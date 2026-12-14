@@ -341,7 +341,7 @@ pub fn cancel_recording(app: AppHandle, runtime: State<'_, AppRuntime>) -> Resul
 
 #[tauri::command]
 pub fn test_paste(app: AppHandle, runtime: State<'_, AppRuntime>) -> Result<(), String> {
-    repaste_text(app, runtime, "Hello from Oto (音)!".to_string(), Some(3000))
+    repaste_text(app, runtime, "Hello from Oto!".to_string(), Some(3000))
 }
 
 #[tauri::command]

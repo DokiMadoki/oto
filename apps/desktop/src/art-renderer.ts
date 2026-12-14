@@ -1,4 +1,4 @@
-import { ArtThemeId } from './brand';
+import { ArtThemeId, drawOtoMark } from './brand';
 
 export type RenderPhase = 'idle' | 'recording' | 'processing';
 
@@ -789,17 +789,16 @@ export class ArtSceneState {
 
     const t = now / 1000;
     const isBusy = phase === 'processing';
+    const sway = isBusy
+      ? Math.sin(t * 3.0) * 0.05
+      : Math.sin(t * 5.0) * 0.12 * Math.min(1, energy + 0.15);
 
     if (theme === 'moonlit-engawa') {
       g.fillStyle = isBusy ? '#9ec5d6' : '#e5b567';
       g.beginPath();
       g.arc(14, 16, 10, 0, Math.PI * 2);
       g.fill();
-      g.fillStyle = '#171410';
-      g.font = 'bold 13px Georgia, serif';
-      g.textAlign = 'center';
-      g.textBaseline = 'middle';
-      g.fillText('音', 14, 16.5);
+      drawOtoMark(g, 14, 16, 15, '#171410', sway);
 
       g.beginPath();
       for (let x = 32; x <= w - 4; x += 2) {
@@ -818,11 +817,7 @@ export class ArtSceneState {
       g.beginPath();
       g.arc(14, 16, 10, 0, Math.PI * 2);
       g.fill();
-      g.fillStyle = '#f8fcff';
-      g.font = 'bold 13px Georgia, serif';
-      g.textAlign = 'center';
-      g.textBaseline = 'middle';
-      g.fillText('音', 14, 16.5);
+      drawOtoMark(g, 14, 16, 15, '#f8fcff', sway);
 
       g.beginPath();
       for (let x = 32; x <= w - 4; x += 2) {
@@ -841,11 +836,7 @@ export class ArtSceneState {
       g.beginPath();
       g.arc(14, 16, 10, 0, Math.PI * 2);
       g.fill();
-      g.fillStyle = '#1b0f0a';
-      g.font = 'bold 13px Georgia, serif';
-      g.textAlign = 'center';
-      g.textBaseline = 'middle';
-      g.fillText('音', 14, 16.5);
+      drawOtoMark(g, 14, 16, 15, '#1b0f0a', sway);
 
       g.beginPath();
       for (let x = 32; x <= w - 4; x += 2) {
@@ -886,14 +877,12 @@ export class ArtSceneState {
     g.beginPath();
     g.arc(14, 16, 10, 0, Math.PI * 2);
     g.fill();
-    g.fillStyle = badgeInk;
-    g.font = 'bold 13px Georgia, serif';
-    g.textAlign = 'center';
-    g.textBaseline = 'middle';
-    g.fillText('音', 14, 16.5);
+    drawOtoMark(g, 14, 16, 15, badgeInk, 0);
 
     g.fillStyle = textInk;
     g.font = '600 13px system-ui, -apple-system, sans-serif';
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
     g.fillText(label, 95, 16.5);
   }
 }

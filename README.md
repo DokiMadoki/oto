@@ -1,4 +1,8 @@
-# Oto (音) — Hardened Cross-Platform Voice Dictation
+<p align="center">
+  <img src="assets/brand/readme-banner.png" alt="Oto — Hardened Cross-Platform Voice Dictation" width="100%" />
+</p>
+
+# Oto — Hardened Cross-Platform Voice Dictation
 
 A fast, security-hardened voice dictation desktop app built from scratch with a **Rust Cargo Workspace + Tauri v2**, featuring three 2000–2018 anime art-directed themes (**Moonlit Engawa**, **August Sky**, and **Dim Classroom Dusk**) inside a custom frameless merged titlebar with live audio-reactive canvas visuals and a transparent `188×46` floating pill.
 
