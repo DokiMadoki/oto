@@ -1,0 +1,7 @@
+/target
+node_modules/
+apps/desktop/dist/
+apps/desktop/src-tauri/redist/*.dll
+dist-release/
+*.log
+.DS_Store

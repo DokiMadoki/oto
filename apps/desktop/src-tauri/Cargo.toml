@@ -1,0 +1,36 @@
+[package]
+name = "voice-flow-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "Hardened cross-platform dictation desktop app"
+
+[[bin]]
+name = "Oto"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+chrono = "0.4"
+directories = "5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }
+voice-flow-core = { path = "../../../crates/core", features = ["embedded-whisper"] }
+voice-flow-platform = { path = "../../../crates/platform" }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(not(windows))'.dependencies]
+keyring = "3"
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+whisper-vulkan = ["voice-flow-core/whisper-vulkan"]
