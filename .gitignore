@@ -3,5 +3,6 @@ node_modules/
 apps/desktop/dist/
 apps/desktop/src-tauri/redist/*.dll
 dist-release/
+VULKAN_SDK/
 *.log
 .DS_Store

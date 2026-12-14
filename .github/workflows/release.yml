@@ -19,6 +19,7 @@ jobs:
     runs-on: windows-latest
     env:
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      ENABLE_VULKAN: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_vulkan }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -41,12 +42,12 @@ jobs:
           }
           "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Set up Vulkan SDK (for GPU Offline Whisper)
-        if: ${{ inputs.enable_vulkan != false }}
-        uses: humbletim/setup-vulkan-sdk@v1
+      - name: Install Vulkan SDK (for GPU Offline Whisper)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_vulkan }}
+        uses: humbletim/install-vulkan-sdk@v1.2
         with:
-          vulkan-query-version: latest
-          vulkan-use-cache: true
+          version: "latest"
+          cache: true
 
       - name: Stage MSVC CRT DLLs for app-local bundling
         shell: pwsh
@@ -75,7 +76,7 @@ jobs:
         working-directory: apps/desktop
         shell: pwsh
         run: |
-          if ("${{ inputs.enable_vulkan }}" -ne "false") {
+          if ($env:ENABLE_VULKAN -eq "true") {
             npx tauri build --features whisper-vulkan
           } else {
             npx tauri build
