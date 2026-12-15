@@ -3,6 +3,7 @@ use reqwest::{multipart, Client};
 use serde::{Deserialize, Serialize};
 
 const GROQ_TRANSCRIBE_URL: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
+const GROQ_TRANSLATE_URL: &str = "https://api.groq.com/openai/v1/audio/translations";
 const GROQ_CHAT_URL: &str = "https://api.groq.com/openai/v1/chat/completions";
 
 pub async fn transcribe_groq(
@@ -33,6 +34,47 @@ pub async fn transcribe_groq(
 
     let resp = client
         .post(GROQ_TRANSCRIBE_URL)
+        .bearer_auth(api_key)
+        .multipart(form)
+        .send()
+        .await?;
+
+    let status = resp.status();
+    let body = resp.text().await?;
+    if !status.is_success() {
+        return Err(CoreError::Provider {
+            provider: "Groq",
+            status: status.as_u16(),
+            message: truncate_msg(&body),
+        });
+    }
+
+    Ok(body.trim().to_string())
+}
+
+/// Translate spoken audio directly into English via Groq Whisper `/audio/translations`.
+pub async fn translate_groq(
+    client: &Client,
+    api_key: &str,
+    wav_bytes: &[u8],
+    prompt_hint: &str,
+) -> Result<String, CoreError> {
+    let file_part = multipart::Part::bytes(wav_bytes.to_vec())
+        .file_name("audio.wav")
+        .mime_str("audio/wav")
+        .map_err(|e| CoreError::Parse(e.to_string()))?;
+
+    let mut form = multipart::Form::new()
+        .text("model", "whisper-large-v3")
+        .text("response_format", "text")
+        .part("file", file_part);
+
+    if !prompt_hint.trim().is_empty() {
+        form = form.text("prompt", prompt_hint.trim().to_string());
+    }
+
+    let resp = client
+        .post(GROQ_TRANSLATE_URL)
         .bearer_auth(api_key)
         .multipart(form)
         .send()

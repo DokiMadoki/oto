@@ -6,22 +6,86 @@
     <style>
       * { box-sizing: border-box; margin: 0; }
       html, body {
-        width: 188px;
+        width: 224px;
         height: 46px;
         background: transparent;
         overflow: hidden;
         font-family: system-ui, -apple-system, sans-serif;
+        user-select: none;
       }
       .pill {
-        width: 180px;
+        width: 216px;
         height: 38px;
         margin: 4px;
         border-radius: 999px;
         display: flex;
         align-items: center;
-        justify-content: center;
-        padding: 0 10px;
+        justify-content: space-between;
+        gap: 6px;
+        padding: 0 8px;
         transition: background 180ms ease, border-color 180ms ease, border-radius 180ms ease;
+      }
+      .pill.drag-mode {
+        cursor: move;
+        outline: 1.5px dashed rgba(229, 181, 103, 0.85);
+      }
+      .pill-canvas {
+        flex: 1 1 auto;
+        min-width: 0;
+        height: 32px;
+        display: block;
+      }
+      .pill-acts {
+        display: none;
+        align-items: center;
+        gap: 4px;
+        flex-shrink: 0;
+      }
+      .pill-acts.on {
+        display: flex;
+      }
+      .pill-btn {
+        width: 22px;
+        height: 22px;
+        border-radius: 50%;
+        border: 1px solid rgba(255, 255, 255, 0.22);
+        background: rgba(255, 255, 255, 0.12);
+        color: #f4ede1;
+        font-size: 11px;
+        line-height: 1;
+        display: grid;
+        place-items: center;
+        cursor: pointer;
+        padding: 0;
+      }
+      .pill[data-theme="august-sky"] .pill-btn {
+        border-color: rgba(15, 34, 61, 0.22);
+        background: rgba(29, 95, 184, 0.12);
+        color: #0f223d;
+      }
+      .pill-btn:hover {
+        filter: brightness(1.18);
+      }
+      .pill-btn.stop {
+        background: rgba(229, 181, 103, 0.28);
+      }
+      .pill-drag-hint {
+        display: none;
+        font-size: 11.5px;
+        font-weight: 600;
+        color: #f4ede1;
+        padding: 0 6px;
+        pointer-events: none;
+        white-space: nowrap;
+      }
+      .pill[data-theme="august-sky"] .pill-drag-hint {
+        color: #0f223d;
+      }
+      .pill.drag-mode .pill-drag-hint {
+        display: block;
+      }
+      .pill.drag-mode .pill-acts {
+        display: none;
       }
       .pill[data-theme="moonlit-engawa"] {
         border-radius: 999px;
@@ -45,7 +109,12 @@
   </head>
   <body>
     <div class="pill" id="pillFrame" data-theme="moonlit-engawa">
-      <canvas id="pillCanvas" width="160" height="32"></canvas>
+      <canvas id="pillCanvas" class="pill-canvas" width="150" height="32"></canvas>
+      <span class="pill-drag-hint" id="pillDragHint">Drag to place</span>
+      <div class="pill-acts" id="pillActs">
+        <button type="button" class="pill-btn stop" id="pillStopBtn" title="Finish &amp; transcribe" aria-label="Stop recording">&#9632;</button>
+        <button type="button" class="pill-btn" id="pillCancelBtn" title="Cancel (Esc)" aria-label="Cancel recording">&times;</button>
+      </div>
     </div>
     <script type="module" src="/src/pill.ts"></script>
   </body>

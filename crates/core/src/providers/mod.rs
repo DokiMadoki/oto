@@ -1,6 +1,7 @@
 pub mod gemini;
 pub mod groq;
 pub mod local;
+pub mod local_llm;
 pub mod offline;
 pub mod openai;
 pub mod openrouter;
@@ -104,22 +105,33 @@ impl AiClient {
             Some(config.language.trim())
         };
 
+        let direct_english_translation = config.llm_provider == LlmProviderKind::None
+            && config.translate_to.trim().eq_ignore_ascii_case("en");
+
         match config.stt_provider {
             SttProviderKind::Groq => {
                 let key = require_key(secrets, SecretKey::GroqApiKey)?;
-                groq::transcribe_groq(&self.http, &key, wav_bytes, language, prompt_hint).await
+                if direct_english_translation {
+                    groq::translate_groq(&self.http, &key, wav_bytes, prompt_hint).await
+                } else {
+                    groq::transcribe_groq(&self.http, &key, wav_bytes, language, prompt_hint).await
+                }
             }
             SttProviderKind::OpenAi => {
                 let key = require_key(secrets, SecretKey::OpenAiApiKey)?;
-                openai::transcribe_openai(
-                    &self.http,
-                    &key,
-                    &config.openai_stt_model,
-                    wav_bytes,
-                    language,
-                    prompt_hint,
-                )
-                .await
+                if direct_english_translation {
+                    openai::translate_openai(&self.http, &key, wav_bytes, prompt_hint).await
+                } else {
+                    openai::transcribe_openai(
+                        &self.http,
+                        &key,
+                        &config.openai_stt_model,
+                        wav_bytes,
+                        language,
+                        prompt_hint,
+                    )
+                    .await
+                }
             }
             SttProviderKind::Gemini => {
                 let key = require_key(secrets, SecretKey::GeminiApiKey)?;
@@ -212,7 +224,21 @@ impl AiClient {
                 };
                 openrouter::chat_openrouter(&self.http, &key, model, prompt).await
             }
+            LlmProviderKind::LocalLlm => {
+                local_llm::chat_local_llm(
+                    &self.http,
+                    &config.local_llm_base_url,
+                    &config.local_llm_model,
+                    prompt,
+                )
+                .await
+            }
         }
+    }
+
+    /// List models available from a local OpenAI-compatible LLM server.
+    pub async fn list_local_llm_models(&self, base_url: &str) -> Result<Vec<String>, CoreError> {
+        local_llm::list_local_llm_models(&self.http, base_url).await
     }
 }
 

@@ -3,6 +3,7 @@ use reqwest::{multipart, Client};
 use serde::{Deserialize, Serialize};
 
 const OPENAI_TRANSCRIBE_URL: &str = "https://api.openai.com/v1/audio/transcriptions";
+const OPENAI_TRANSLATE_URL: &str = "https://api.openai.com/v1/audio/translations";
 const OPENAI_CHAT_URL: &str = "https://api.openai.com/v1/chat/completions";
 
 pub async fn transcribe_openai(
@@ -40,6 +41,47 @@ pub async fn transcribe_openai(
 
     let resp = client
         .post(OPENAI_TRANSCRIBE_URL)
+        .bearer_auth(api_key)
+        .multipart(form)
+        .send()
+        .await?;
+
+    let status = resp.status();
+    let body = resp.text().await?;
+    if !status.is_success() {
+        return Err(CoreError::Provider {
+            provider: "OpenAI",
+            status: status.as_u16(),
+            message: body.chars().take(240).collect(),
+        });
+    }
+
+    Ok(body.trim().to_string())
+}
+
+/// Translate spoken audio directly into English via OpenAI Whisper `/audio/translations`.
+pub async fn translate_openai(
+    client: &Client,
+    api_key: &str,
+    wav_bytes: &[u8],
+    prompt_hint: &str,
+) -> Result<String, CoreError> {
+    let file_part = multipart::Part::bytes(wav_bytes.to_vec())
+        .file_name("audio.wav")
+        .mime_str("audio/wav")
+        .map_err(|e| CoreError::Parse(e.to_string()))?;
+
+    let mut form = multipart::Form::new()
+        .text("model", "whisper-1")
+        .text("response_format", "text")
+        .part("file", file_part);
+
+    if !prompt_hint.trim().is_empty() {
+        form = form.text("prompt", prompt_hint.trim().to_string());
+    }
+
+    let resp = client
+        .post(OPENAI_TRANSLATE_URL)
         .bearer_auth(api_key)
         .multipart(form)
         .send()

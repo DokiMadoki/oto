@@ -1,12 +1,16 @@
 use crate::state::{AppRuntime, BootstrapState};
 use crate::{
-    cancel_recording_flow, emit_bootstrap, emit_log, polish_raw_text, refresh_tray_menu,
-    restart_hotkey_listener, start_recording_flow, stop_and_process_flow,
+    cancel_recording_flow, emit_bootstrap, emit_log, flash_pill_toast, polish_raw_text,
+    refresh_tray_menu, resolve_style_label, restart_hotkey_listener, set_pill_visible,
+    start_meeting_recording_flow, start_recording_flow, stop_and_process_flow,
 };
 use chrono::Utc;
+use futures_util::StreamExt;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -14,7 +18,11 @@ use tauri_plugin_autostart::ManagerExt;
 use uuid::Uuid;
 use voice_flow_core::audio::{decode_audio_file_to_wav_16k, split_wav_16k_chunks};
 use voice_flow_core::config::{
-    AppConfig, AppStyleRule, BackupBundle, DictEntry, HistoryEntry, Snippet, StyleMode, UsageRecord,
+    AppConfig, AppStyleRule, BackupBundle, CustomStylePreset, DictEntry, HistoryEntry, Snippet,
+    StyleMode, UsageRecord,
+};
+use voice_flow_core::export::{
+    format_entries_markdown, format_entries_txt, format_entry_srt, format_entry_vtt,
 };
 use voice_flow_core::models::{
     delete_model, download_model, list_model_statuses, OfflineModelStatus,
@@ -25,7 +33,7 @@ use voice_flow_core::secrets::{
     check_key_prefix_warning, sanitize_api_key, SecretKey, SecretStatus, SecretStore,
 };
 use voice_flow_platform::audio_capture::AudioRecorder;
-use voice_flow_platform::{paste_text_preserving_clipboard, AudioDeviceInfo};
+use voice_flow_platform::{paste_text_preserving_clipboard, send_undo, AudioDeviceInfo};
 
 #[tauri::command]
 pub fn get_bootstrap_state(
@@ -42,27 +50,44 @@ pub fn update_config(
     runtime: State<'_, AppRuntime>,
     config: AppConfig,
 ) -> Result<BootstrapState, String> {
-    let (restart_keys, prev_mode, prev_hands, prev_theme, new_theme) = {
+    let (restart_keys, prev_mode, prev_custom_id, prev_hands, prev_theme, new_theme) = {
         let mut guard = runtime
             .persisted
             .lock()
             .map_err(|_| "state lock poisoned".to_string())?;
         let keys_changed = guard.config.hold_keys != config.hold_keys
             || guard.config.style_cycle_keys != config.style_cycle_keys
+            || guard.config.undo_paste_keys != config.undo_paste_keys
             || guard.config.hands_free != config.hands_free;
         let prev_mode = guard.config.mode;
+        let prev_custom_id = guard.config.active_custom_style_id.clone();
         let prev_hands = guard.config.hands_free;
         let prev_theme = guard.config.theme.clone();
         let new_theme = config.theme.clone();
         guard.config = config;
-        (keys_changed, prev_mode, prev_hands, prev_theme, new_theme)
+        (
+            keys_changed,
+            prev_mode,
+            prev_custom_id,
+            prev_hands,
+            prev_theme,
+            new_theme,
+        )
     };
     runtime.save_persisted()?;
 
     if restart_keys || prev_hands != runtime.persisted.lock().map(|g| g.config.hands_free).unwrap_or(true) {
         restart_hotkey_listener(&app, &runtime);
     }
-    if prev_mode != runtime.persisted.lock().map(|g| g.config.mode).unwrap_or(prev_mode) {
+    let (new_mode, new_custom_id) = runtime
+        .persisted
+        .lock()
+        .map(|g| (g.config.mode, g.config.active_custom_style_id.clone()))
+        .unwrap_or((prev_mode, prev_custom_id.clone()));
+    if prev_mode != new_mode || prev_custom_id != new_custom_id {
+        if let Ok(mut ov) = runtime.style_override.lock() {
+            *ov = None;
+        }
         refresh_tray_menu(&app, &runtime);
     }
     if prev_theme != new_theme {
@@ -125,6 +150,86 @@ pub fn save_app_rules(
         guard.app_rules = app_rules;
     }
     runtime.save_persisted()?;
+    emit_bootstrap(&app, &runtime);
+    let autostart = app.autolaunch().is_enabled().unwrap_or(false);
+    runtime.bootstrap(autostart)
+}
+
+#[tauri::command]
+pub fn save_custom_styles(
+    app: AppHandle,
+    runtime: State<'_, AppRuntime>,
+    custom_styles: Vec<CustomStylePreset>,
+) -> Result<BootstrapState, String> {
+    {
+        let mut guard = runtime
+            .persisted
+            .lock()
+            .map_err(|_| "state lock poisoned".to_string())?;
+        guard.custom_styles = custom_styles;
+        if let Some(active_id) = guard.config.active_custom_style_id.clone() {
+            if !guard.custom_styles.iter().any(|c| c.id == active_id) {
+                guard.config.active_custom_style_id = None;
+            }
+        }
+    }
+    runtime.save_persisted()?;
+    refresh_tray_menu(&app, &runtime);
+    emit_bootstrap(&app, &runtime);
+    let autostart = app.autolaunch().is_enabled().unwrap_or(false);
+    runtime.bootstrap(autostart)
+}
+
+#[tauri::command]
+pub fn toggle_pin_history_item(
+    app: AppHandle,
+    runtime: State<'_, AppRuntime>,
+    id: String,
+) -> Result<BootstrapState, String> {
+    {
+        let mut guard = runtime
+            .persisted
+            .lock()
+            .map_err(|_| "state lock poisoned".to_string())?;
+        if let Some(entry) = guard.history.iter_mut().find(|h| h.id == id) {
+            entry.pinned = !entry.pinned;
+        }
+    }
+    runtime.save_persisted()?;
+    emit_bootstrap(&app, &runtime);
+    let autostart = app.autolaunch().is_enabled().unwrap_or(false);
+    runtime.bootstrap(autostart)
+}
+
+#[tauri::command]
+pub fn add_dictionary_entry(
+    app: AppHandle,
+    runtime: State<'_, AppRuntime>,
+    from: String,
+    to: String,
+) -> Result<BootstrapState, String> {
+    let f = from.trim().to_string();
+    let t = to.trim().to_string();
+    if f.is_empty() || t.is_empty() {
+        return Err("Both 'heard as' and 'write as' fields are required".to_string());
+    }
+    {
+        let mut guard = runtime
+            .persisted
+            .lock()
+            .map_err(|_| "state lock poisoned".to_string())?;
+        if let Some(existing) = guard
+            .dictionary
+            .iter_mut()
+            .find(|d| d.from.eq_ignore_ascii_case(&f))
+        {
+            existing.to = t.clone();
+        } else {
+            guard.dictionary.insert(0, DictEntry { from: f.clone(), to: t.clone() });
+        }
+    }
+    runtime.save_persisted()?;
+    emit_log(&app, &runtime, format!("Added dictionary rule: {f} → {t}"));
     emit_bootstrap(&app, &runtime);
     let autostart = app.autolaunch().is_enabled().unwrap_or(false);
     runtime.bootstrap(autostart)
@@ -231,6 +336,28 @@ pub async fn test_api_key(
 }
 
 #[tauri::command]
+pub async fn test_local_llm(
+    app: AppHandle,
+    runtime: State<'_, AppRuntime>,
+    base_url: String,
+) -> Result<Vec<String>, String> {
+    let res = runtime
+        .ai
+        .list_local_llm_models(&base_url)
+        .await
+        .map_err(|e| e.to_string());
+    match &res {
+        Ok(models) => emit_log(
+            &app,
+            &runtime,
+            format!("Connected to Local LLM ({} models found)", models.len()),
+        ),
+        Err(err) => emit_log(&app, &runtime, format!("Local LLM check failed: {err}")),
+    }
+    res
+}
+
+#[tauri::command]
 pub fn clear_api_key(
     app: AppHandle,
     runtime: State<'_, AppRuntime>,
@@ -263,6 +390,12 @@ pub fn set_talk_keys(
     if keys.is_empty() {
         return Err("At least one talk key is required".to_string());
     }
+    #[cfg(windows)]
+    for k in &keys {
+        if voice_flow_platform::key_code_to_vk(k).is_none() {
+            return Err(format!("Unsupported key: {k}"));
+        }
+    }
     {
         let mut guard = runtime
             .persisted
@@ -288,11 +421,20 @@ pub fn set_style_cycle_keys(
     runtime: State<'_, AppRuntime>,
     keys: Vec<String>,
 ) -> Result<BootstrapState, String> {
+    #[cfg(windows)]
+    for k in &keys {
+        if voice_flow_platform::key_code_to_vk(k).is_none() {
+            return Err(format!("Unsupported key: {k}"));
+        }
+    }
     {
         let mut guard = runtime
             .persisted
             .lock()
             .map_err(|_| "state lock poisoned".to_string())?;
+        if !keys.is_empty() && (keys == guard.config.hold_keys || keys == guard.config.undo_paste_keys) {
+            return Err("Quick-Style shortcut cannot collide with another shortcut".to_string());
+        }
         guard.config.style_cycle_keys = keys.clone();
     }
     runtime.save_persisted()?;
@@ -312,6 +454,67 @@ pub fn set_style_cycle_keys(
 }
 
 #[tauri::command]
+pub fn set_undo_paste_keys(
+    app: AppHandle,
+    runtime: State<'_, AppRuntime>,
+    keys: Vec<String>,
+) -> Result<BootstrapState, String> {
+    #[cfg(windows)]
+    for k in &keys {
+        if voice_flow_platform::key_code_to_vk(k).is_none() {
+            return Err(format!("Unsupported key: {k}"));
+        }
+    }
+    {
+        let mut guard = runtime
+            .persisted
+            .lock()
+            .map_err(|_| "state lock poisoned".to_string())?;
+        if !keys.is_empty() && (keys == guard.config.hold_keys || keys == guard.config.style_cycle_keys) {
+            return Err("Undo Paste shortcut cannot collide with another shortcut".to_string());
+        }
+        guard.config.undo_paste_keys = keys.clone();
+    }
+    runtime.save_persisted()?;
+    restart_hotkey_listener(&app, &runtime);
+    emit_log(
+        &app,
+        &runtime,
+        if keys.is_empty() {
+            "Undo last paste shortcut disabled".to_string()
+        } else {
+            format!("Undo last paste shortcut updated to {}", keys.join(" + "))
+        },
+    );
+    emit_bootstrap(&app, &runtime);
+    let autostart = app.autolaunch().is_enabled().unwrap_or(false);
+    runtime.bootstrap(autostart)
+}
+
+#[tauri::command]
+pub fn trigger_undo_paste(
+    app: AppHandle,
+    runtime: State<'_, AppRuntime>,
+    delay_ms: Option<u64>,
+) -> Result<(), String> {
+    let wait = delay_ms.unwrap_or(3000).min(10000);
+    let app_handle = app.clone();
+    let _ = &runtime;
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(wait));
+        let rt: State<'_, AppRuntime> = app_handle.state();
+        match send_undo() {
+            Ok(()) => {
+                emit_log(&app_handle, &rt, "Undid last paste (Ctrl+Z)");
+                flash_pill_toast(&app_handle, "Undid last paste");
+            }
+            Err(e) => emit_log(&app_handle, &rt, format!("Undo failed: {e}")),
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
 pub fn pause_hotkey_listener(runtime: State<'_, AppRuntime>, paused: bool) -> Result<(), String> {
     if let Ok(guard) = runtime.hotkey.lock() {
         if let Some(listener) = guard.as_ref() {
@@ -324,6 +527,12 @@ pub fn pause_hotkey_listener(runtime: State<'_, AppRuntime>, paused: bool) -> Re
 #[tauri::command]
 pub fn start_manual_recording(app: AppHandle, runtime: State<'_, AppRuntime>) -> Result<(), String> {
     start_recording_flow(&app, &runtime, true);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn start_meeting_recording(app: AppHandle, runtime: State<'_, AppRuntime>) -> Result<(), String> {
+    start_meeting_recording_flow(&app, &runtime);
     Ok(())
 }
 
@@ -520,6 +729,102 @@ pub async fn repolish_history_item(
     runtime: State<'_, AppRuntime>,
     id: String,
     mode: StyleMode,
+    custom_style_id: Option<String>,
+    repaste_delay_ms: Option<u64>,
+) -> Result<BootstrapState, String> {
+    let (raw, config, dict, snippets, custom_styles) = {
+        let guard = runtime
+            .persisted
+            .lock()
+            .map_err(|_| "state lock poisoned".to_string())?;
+        let entry = guard
+            .history
+            .iter()
+            .find(|h| h.id == id)
+            .ok_or_else(|| "History entry not found".to_string())?;
+        (
+            entry.raw.clone(),
+            guard.config.clone(),
+            guard.dictionary.clone(),
+            guard.snippets.clone(),
+            guard.custom_styles.clone(),
+        )
+    };
+
+    let (polished, _) = polish_raw_text(
+        &app,
+        &runtime,
+        &config,
+        &dict,
+        &snippets,
+        &custom_styles,
+        &raw,
+        mode,
+        custom_style_id.as_deref(),
+        false,
+        None,
+        None,
+        None,
+    )
+    .await;
+
+    let style_label = resolve_style_label(mode, custom_style_id.as_deref(), &custom_styles);
+    let custom_name = if mode == StyleMode::Custom {
+        custom_style_id.as_deref().and_then(|cid| {
+            custom_styles
+                .iter()
+                .find(|c| c.id == cid)
+                .map(|c| c.name.clone())
+        })
+    } else {
+        None
+    };
+
+    let out_words = polished.split_whitespace().count();
+    let restore_clip = config.restore_clipboard;
+    let paste_copy = polished.clone();
+    {
+        let mut guard = runtime
+            .persisted
+            .lock()
+            .map_err(|_| "state lock poisoned".to_string())?;
+        if let Some(entry) = guard.history.iter_mut().find(|h| h.id == id) {
+            entry.output = polished;
+            entry.mode = mode;
+            entry.custom_style_name = custom_name;
+            entry.words = out_words;
+        }
+    }
+    runtime.save_persisted()?;
+    emit_log(
+        &app,
+        &runtime,
+        format!("Re-polished entry into {style_label} style"),
+    );
+
+    if let Some(delay) = repaste_delay_ms {
+        let wait = delay.min(10000);
+        let app_handle = app.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(wait));
+            let rt: State<'_, AppRuntime> = app_handle.state();
+            match paste_text_preserving_clipboard(&paste_copy, restore_clip, false) {
+                Ok(()) => emit_log(&app_handle, &rt, "Re-polished and pasted at cursor"),
+                Err(e) => emit_log(&app_handle, &rt, format!("Re-polish paste failed: {e}")),
+            }
+        });
+    }
+
+    emit_bootstrap(&app, &runtime);
+    let autostart = app.autolaunch().is_enabled().unwrap_or(false);
+    runtime.bootstrap(autostart)
+}
+
+#[tauri::command]
+pub async fn resummarize_meeting_item(
+    app: AppHandle,
+    runtime: State<'_, AppRuntime>,
+    id: String,
 ) -> Result<BootstrapState, String> {
     let (raw, config, dict, snippets) = {
         let guard = runtime
@@ -539,42 +844,65 @@ pub async fn repolish_history_item(
         )
     };
 
-    let (polished, _) = polish_raw_text(
-        &app, &runtime, &config, &dict, &snippets, &raw, mode, false, None, None,
-    )
-    .await;
+    if config.llm_provider == voice_flow_core::config::LlmProviderKind::None {
+        return Err("Enable an AI Cleanup / LLM provider in Settings to summarize meetings.".to_string());
+    }
 
-    let out_words = polished.split_whitespace().count();
+    let expanded = voice_flow_core::pipeline::apply_snippets(
+        &voice_flow_core::pipeline::apply_dictionary(&raw, &dict),
+        &snippets,
+    );
+    let notes = crate::summarize_meeting_transcript(
+        &runtime.ai,
+        &config,
+        &runtime.secrets,
+        &expanded,
+        &dict,
+    )
+    .await?;
+    let final_notes = voice_flow_core::pipeline::apply_dictionary(&notes, &dict);
+    let out_words = final_notes.split_whitespace().count();
+
     {
         let mut guard = runtime
             .persisted
             .lock()
             .map_err(|_| "state lock poisoned".to_string())?;
         if let Some(entry) = guard.history.iter_mut().find(|h| h.id == id) {
-            entry.output = polished;
-            entry.mode = mode;
+            entry.output = final_notes;
+            entry.mode = StyleMode::Notes;
+            if entry.custom_style_name.is_none()
+                && entry.app_name.as_deref() == Some("Meeting Recording")
+            {
+                entry.custom_style_name = Some("Meeting Notes".to_string());
+            }
             entry.words = out_words;
         }
     }
     runtime.save_persisted()?;
-    emit_log(
-        &app,
-        &runtime,
-        format!("Re-polished entry into {} style", mode.label()),
-    );
+    emit_log(&app, &runtime, "Re-summarized meeting notes");
     emit_bootstrap(&app, &runtime);
     let autostart = app.autolaunch().is_enabled().unwrap_or(false);
     runtime.bootstrap(autostart)
 }
 
-#[tauri::command]
-pub async fn transcribe_audio_file(
-    app: AppHandle,
-    runtime: State<'_, AppRuntime>,
-    path: String,
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioImportProgressPayload {
+    pub index: usize,
+    pub total: usize,
+    pub file_name: String,
+    pub status: String,
+}
+
+async fn transcribe_single_audio_path(
+    app: &AppHandle,
+    runtime: &AppRuntime,
+    path: &str,
     mode: Option<StyleMode>,
+    custom_style_id: Option<&str>,
 ) -> Result<HistoryEntry, String> {
-    let file_path = PathBuf::from(&path);
+    let file_path = PathBuf::from(path);
     if !file_path.exists() {
         return Err("Selected audio file does not exist".to_string());
     }
@@ -584,7 +912,7 @@ pub async fn transcribe_audio_file(
         .unwrap_or("audio")
         .to_string();
 
-    let (config, dict, snippets) = {
+    let (config, dict, snippets, custom_styles) = {
         let guard = runtime
             .persisted
             .lock()
@@ -593,12 +921,13 @@ pub async fn transcribe_audio_file(
             guard.config.clone(),
             guard.dictionary.clone(),
             guard.snippets.clone(),
+            guard.custom_styles.clone(),
         )
     };
     let effective_mode = mode.unwrap_or(StyleMode::Notes);
     let trim_silence = config.trim_silence;
 
-    emit_log(&app, &runtime, format!("Importing audio file '{file_name}'…"));
+    emit_log(app, runtime, format!("Importing audio file '{file_name}'…"));
 
     let path_clone = file_path.clone();
     let (wav_bytes, duration_secs) = tokio::task::spawn_blocking(move || {
@@ -609,7 +938,11 @@ pub async fn transcribe_audio_file(
     .map_err(|e| e.to_string())?;
 
     let chunks = split_wav_16k_chunks(&wav_bytes, 420).map_err(|e| e.to_string())?;
-    let hint = build_whisper_hint(&dict, None);
+    let hint = if chunks.len() > 1 {
+        String::new()
+    } else {
+        build_whisper_hint(&dict, None)
+    };
     let mut parts = Vec::with_capacity(chunks.len());
     for chunk in chunks {
         let text = runtime
@@ -629,18 +962,33 @@ pub async fn transcribe_audio_file(
     let raw_words = raw.split_whitespace().count();
 
     let (final_text, _) = polish_raw_text(
-        &app,
-        &runtime,
+        app,
+        runtime,
         &config,
         &dict,
         &snippets,
+        &custom_styles,
         &raw,
         effective_mode,
+        custom_style_id,
         false,
+        None,
         None,
         None,
     )
     .await;
+
+    let style_label = resolve_style_label(effective_mode, custom_style_id, &custom_styles);
+    let custom_name = if effective_mode == StyleMode::Custom {
+        custom_style_id.and_then(|cid| {
+            custom_styles
+                .iter()
+                .find(|c| c.id == cid)
+                .map(|c| c.name.clone())
+        })
+    } else {
+        None
+    };
 
     let now_ms = Utc::now().timestamp_millis();
     let entry = HistoryEntry {
@@ -652,8 +1000,10 @@ pub async fn transcribe_audio_file(
         output: final_text,
         duration_secs,
         mode: effective_mode,
+        custom_style_name: custom_name,
         app_name: Some(file_name.clone()),
         stt_provider: config.stt_provider,
+        pinned: false,
     };
 
     {
@@ -673,18 +1023,153 @@ pub async fn transcribe_audio_file(
     }
     runtime.save_persisted()?;
     emit_log(
-        &app,
-        &runtime,
+        app,
+        runtime,
         format!(
             "Imported '{}' ({:.1}s, {} words, {})",
-            file_name,
-            duration_secs,
-            entry.words,
-            effective_mode.label()
+            file_name, duration_secs, entry.words, style_label
         ),
     );
-    emit_bootstrap(&app, &runtime);
+    emit_bootstrap(app, runtime);
     Ok(entry)
+}
+
+#[tauri::command]
+pub async fn transcribe_audio_file(
+    app: AppHandle,
+    runtime: State<'_, AppRuntime>,
+    path: String,
+    mode: Option<StyleMode>,
+    custom_style_id: Option<String>,
+) -> Result<HistoryEntry, String> {
+    transcribe_single_audio_path(&app, &runtime, &path, mode, custom_style_id.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn transcribe_audio_files(
+    app: AppHandle,
+    runtime: State<'_, AppRuntime>,
+    paths: Vec<String>,
+    mode: Option<StyleMode>,
+    custom_style_id: Option<String>,
+) -> Result<Vec<HistoryEntry>, String> {
+    if paths.is_empty() {
+        return Err("No audio files selected".to_string());
+    }
+    let total = paths.len();
+    let mut entries = Vec::with_capacity(total);
+    for (idx, p) in paths.into_iter().enumerate() {
+        let file_name = Path::new(&p)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("audio")
+            .to_string();
+        let _ = app.emit(
+            "audio-import-progress",
+            AudioImportProgressPayload {
+                index: idx + 1,
+                total,
+                file_name: file_name.clone(),
+                status: format!("Processing {}/{total}: {file_name}", idx + 1),
+            },
+        );
+        let entry = transcribe_single_audio_path(
+            &app,
+            &runtime,
+            &p,
+            mode,
+            custom_style_id.as_deref(),
+        )
+        .await?;
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+#[tauri::command]
+pub fn export_history_file(
+    app: AppHandle,
+    runtime: State<'_, AppRuntime>,
+    path: String,
+    format: String,
+    entry_id: Option<String>,
+) -> Result<usize, String> {
+    let entries: Vec<HistoryEntry> = {
+        let guard = runtime
+            .persisted
+            .lock()
+            .map_err(|_| "state lock poisoned".to_string())?;
+        if let Some(id) = entry_id {
+            guard
+                .history
+                .iter()
+                .filter(|h| h.id == id)
+                .cloned()
+                .collect()
+        } else {
+            guard.history.clone()
+        }
+    };
+
+    if entries.is_empty() {
+        return Err("No matching history entries to export".to_string());
+    }
+
+    let content = match format.trim().to_ascii_lowercase().as_str() {
+        "txt" => format_entries_txt(&entries),
+        "md" | "markdown" => format_entries_markdown(&entries),
+        "srt" => format_entry_srt(&entries[0]),
+        "vtt" => format_entry_vtt(&entries[0]),
+        other => return Err(format!("Unsupported export format: {other}")),
+    };
+
+    fs::write(&path, content).map_err(|e| format!("Failed to write export: {e}"))?;
+    emit_log(
+        &app,
+        &runtime,
+        format!("Exported {} entry(ies) to {}", entries.len(), path),
+    );
+    Ok(entries.len())
+}
+
+#[tauri::command]
+pub fn set_pill_drag_mode(app: AppHandle, runtime: State<'_, AppRuntime>, enabled: bool) -> Result<(), String> {
+    if let Ok(mut guard) = runtime.pill_drag_mode.lock() {
+        *guard = enabled;
+    }
+    let _ = app.emit("pill-drag-mode", enabled);
+    if enabled {
+        set_pill_visible(&app, true, true);
+    } else {
+        let is_idle = runtime
+            .phase
+            .lock()
+            .map(|p| matches!(*p, crate::state::DictationPhase::Idle))
+            .unwrap_or(true);
+        if is_idle {
+            set_pill_visible(&app, false, false);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reset_pill_position(app: AppHandle, runtime: State<'_, AppRuntime>) -> Result<BootstrapState, String> {
+    {
+        let mut guard = runtime
+            .persisted
+            .lock()
+            .map_err(|_| "state lock poisoned".to_string())?;
+        guard.config.pill_position = None;
+    }
+    runtime.save_persisted()?;
+    let dragging = runtime.pill_drag_mode.lock().map(|g| *g).unwrap_or(false);
+    if dragging {
+        set_pill_visible(&app, true, true);
+    }
+    emit_bootstrap(&app, &runtime);
+    let autostart = app.autolaunch().is_enabled().unwrap_or(false);
+    runtime.bootstrap(autostart)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -695,7 +1180,35 @@ pub struct UpdateCheckResult {
     pub latest_version: Option<String>,
     pub update_available: bool,
     pub release_url: Option<String>,
+    pub installer_url: Option<String>,
+    pub installer_name: Option<String>,
+    pub checksums_url: Option<String>,
     pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProgressPayload {
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: u8,
+    pub stage: String,
+}
+
+fn validate_github_download_url(raw: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(raw.trim()).map_err(|e| format!("Invalid update URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("Update downloads require HTTPS".to_string());
+    }
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let allowed = host == "github.com"
+        || host == "objects.githubusercontent.com"
+        || host == "release-assets.githubusercontent.com"
+        || host.ends_with(".githubusercontent.com");
+    if !allowed {
+        return Err("Update download host is not an official GitHub Releases domain".to_string());
+    }
+    Ok(())
 }
 
 fn is_valid_github_repo(repo: &str) -> bool {
@@ -745,6 +1258,9 @@ pub async fn check_for_updates(
             latest_version: None,
             update_available: false,
             release_url: None,
+            installer_url: None,
+            installer_name: None,
+            checksums_url: None,
             notes: Some("Enter a GitHub repository (owner/repo) above first.".to_string()),
         });
     }
@@ -779,6 +1295,27 @@ pub async fn check_for_updates(
         .or_else(|| json["body"].as_str())
         .map(|s| s.lines().next().unwrap_or("").to_string());
 
+    let mut installer_url: Option<String> = None;
+    let mut installer_name: Option<String> = None;
+    let mut checksums_url: Option<String> = None;
+    if let Some(assets) = json["assets"].as_array() {
+        for asset in assets {
+            let name = asset["name"].as_str().unwrap_or("");
+            let dl = asset["browser_download_url"].as_str().unwrap_or("");
+            if dl.is_empty() {
+                continue;
+            }
+            if name.eq_ignore_ascii_case("SHA256SUMS.txt") {
+                checksums_url = Some(dl.to_string());
+            } else if name.to_ascii_lowercase().ends_with("-setup.exe")
+                || (installer_url.is_none() && name.to_ascii_lowercase().ends_with(".exe"))
+            {
+                installer_url = Some(dl.to_string());
+                installer_name = Some(name.to_string());
+            }
+        }
+    }
+
     let latest_clean = tag.trim_start_matches(['v', 'V']).to_string();
     let update_available =
         !latest_clean.is_empty() && parse_semver(&latest_clean) > parse_semver(&current_version);
@@ -793,6 +1330,154 @@ pub async fn check_for_updates(
         },
         update_available,
         release_url,
+        installer_url,
+        installer_name,
+        checksums_url,
         notes,
     })
+}
+
+#[tauri::command]
+pub async fn download_and_install_update(
+    app: AppHandle,
+    runtime: State<'_, AppRuntime>,
+    installer_url: String,
+    installer_name: String,
+    checksums_url: Option<String>,
+) -> Result<String, String> {
+    validate_github_download_url(&installer_url)?;
+    if let Some(ref c_url) = checksums_url {
+        validate_github_download_url(c_url)?;
+    }
+
+    let safe_name = Path::new(&installer_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && n.to_ascii_lowercase().ends_with(".exe"))
+        .ok_or_else(|| "Invalid installer filename".to_string())?
+        .to_string();
+
+    let update_dir = std::env::temp_dir().join("oto-update");
+    fs::create_dir_all(&update_dir).map_err(|e| format!("Failed to prepare update folder: {e}"))?;
+    let target_path = update_dir.join(&safe_name);
+
+    emit_log(&app, &runtime, format!("Downloading update {safe_name}…"));
+    let resp = runtime
+        .ai
+        .http()
+        .get(&installer_url)
+        .header("User-Agent", format!("Oto/{}", env!("CARGO_PKG_VERSION")))
+        .send()
+        .await
+        .map_err(|e| format!("Download failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Installer download returned HTTP {}", resp.status()));
+    }
+
+    let total_bytes = resp.content_length().unwrap_or(0);
+    let mut file = fs::File::create(&target_path)
+        .map_err(|e| format!("Cannot create installer file: {e}"))?;
+    let mut stream = resp.bytes_stream();
+    let mut downloaded: u64 = 0;
+    let mut hasher = Sha256::new();
+
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| format!("Download stream error: {e}"))?;
+        file.write_all(&chunk)
+            .map_err(|e| format!("Failed writing installer: {e}"))?;
+        hasher.update(&chunk);
+        downloaded += chunk.len() as u64;
+        let percent = if total_bytes > 0 {
+            ((downloaded as f64 / total_bytes as f64) * 100.0).min(100.0) as u8
+        } else {
+            0
+        };
+        let _ = app.emit(
+            "update-download-progress",
+            UpdateProgressPayload {
+                downloaded_bytes: downloaded,
+                total_bytes,
+                percent,
+                stage: "Downloading installer…".to_string(),
+            },
+        );
+    }
+    file.flush().map_err(|e| format!("Flush error: {e}"))?;
+    drop(file);
+
+    if let Some(c_url) = checksums_url {
+        let _ = app.emit(
+            "update-download-progress",
+            UpdateProgressPayload {
+                downloaded_bytes: downloaded,
+                total_bytes,
+                percent: 100,
+                stage: "Verifying SHA-256 checksum…".to_string(),
+            },
+        );
+        let sums_resp = runtime
+            .ai
+            .http()
+            .get(&c_url)
+            .header("User-Agent", format!("Oto/{}", env!("CARGO_PKG_VERSION")))
+            .send()
+            .await
+            .map_err(|e| format!("Checksum fetch failed: {e}"))?;
+        if !sums_resp.status().is_success() {
+            let _ = fs::remove_file(&target_path);
+            return Err(format!("SHA256SUMS.txt returned HTTP {}", sums_resp.status()));
+        }
+        let sums_text = sums_resp
+            .text()
+            .await
+            .map_err(|e| format!("Invalid SHA256SUMS.txt: {e}"))?;
+        let expected_hash = sums_text
+            .lines()
+            .find_map(|line| {
+                let mut parts = line.split_whitespace();
+                let hash = parts.next()?;
+                let name = parts.next()?.trim_start_matches('*');
+                let base = Path::new(name).file_name()?.to_str()?;
+                if base.eq_ignore_ascii_case(&safe_name) {
+                    Some(hash.to_ascii_lowercase())
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| {
+                let _ = fs::remove_file(&target_path);
+                format!("No SHA-256 entry found for {safe_name} in SHA256SUMS.txt")
+            })?;
+
+        let digest = hasher.finalize();
+        let actual_hash: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        if actual_hash != expected_hash {
+            let _ = fs::remove_file(&target_path);
+            return Err("SHA-256 verification failed — installer deleted.".to_string());
+        }
+        emit_log(&app, &runtime, "SHA-256 checksum verified.");
+    }
+
+    let _ = app.emit(
+        "update-download-progress",
+        UpdateProgressPayload {
+            downloaded_bytes: downloaded,
+            total_bytes,
+            percent: 100,
+            stage: "Launching installer…".to_string(),
+        },
+    );
+
+    std::process::Command::new(&target_path)
+        .spawn()
+        .map_err(|e| format!("Failed to launch installer: {e}"))?;
+
+    let app_for_exit = app.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(350));
+        app_for_exit.exit(0);
+    });
+
+    Ok(format!("Launched {safe_name}"))
 }

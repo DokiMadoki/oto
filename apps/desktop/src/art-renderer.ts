@@ -773,10 +773,12 @@ export class ArtSceneState {
     theme: ArtThemeId,
     phase: RenderPhase,
     energy: number,
-    now: number
+    now: number,
+    timerLabel: string | null = null,
+    isMeeting = false
   ): void {
     const dpr = window.devicePixelRatio || 1;
-    const w = 160;
+    const w = canvas.clientWidth || 150;
     const h = 32;
     if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
       canvas.width = Math.round(w * dpr);
@@ -793,69 +795,82 @@ export class ArtSceneState {
       ? Math.sin(t * 3.0) * 0.05
       : Math.sin(t * 5.0) * 0.12 * Math.min(1, energy + 0.15);
 
+    const waveStart = 30;
+    const rightReserve = timerLabel ? 36 : 4;
+    const waveEnd = Math.max(waveStart + 24, w - rightReserve);
+
     if (theme === 'moonlit-engawa') {
-      g.fillStyle = isBusy ? '#9ec5d6' : '#e5b567';
+      g.fillStyle = isMeeting ? '#86efac' : isBusy ? '#9ec5d6' : '#e5b567';
       g.beginPath();
       g.arc(14, 16, 10, 0, Math.PI * 2);
       g.fill();
       drawOtoMark(g, 14, 16, 15, '#171410', sway);
 
       g.beginPath();
-      for (let x = 32; x <= w - 4; x += 2) {
-        const u = (x - 32) / (w - 36);
+      for (let x = waveStart; x <= waveEnd; x += 2) {
+        const u = (x - waveStart) / (waveEnd - waveStart);
         const env = Math.sin(u * Math.PI);
         const amp = isBusy ? 4.2 : 10 * energy;
         const y = 16 + Math.sin(x * 0.14 + t * 5.2) * amp * env;
-        if (x === 32) g.moveTo(x, y);
+        if (x === waveStart) g.moveTo(x, y);
         else g.lineTo(x, y);
       }
-      g.strokeStyle = isBusy ? '#9ec5d6' : '#e5b567';
+      g.strokeStyle = isMeeting ? '#86efac' : isBusy ? '#9ec5d6' : '#e5b567';
       g.lineWidth = 1.9;
       g.stroke();
     } else if (theme === 'august-sky') {
-      g.fillStyle = isBusy ? '#58a9e8' : '#1d5fb8';
+      g.fillStyle = isMeeting ? '#059669' : isBusy ? '#58a9e8' : '#1d5fb8';
       g.beginPath();
       g.arc(14, 16, 10, 0, Math.PI * 2);
       g.fill();
       drawOtoMark(g, 14, 16, 15, '#f8fcff', sway);
 
       g.beginPath();
-      for (let x = 32; x <= w - 4; x += 2) {
-        const u = (x - 32) / (w - 36);
+      for (let x = waveStart; x <= waveEnd; x += 2) {
+        const u = (x - waveStart) / (waveEnd - waveStart);
         const amp = isBusy ? 4 : 9.5 * energy;
         const y = 16 + Math.sin(u * Math.PI * 2) * Math.sin(t * 15) * amp;
-        if (x === 32) g.moveTo(x, y);
+        if (x === waveStart) g.moveTo(x, y);
         else g.lineTo(x, y);
       }
-      g.strokeStyle = isBusy ? '#46658a' : '#1d5fb8';
+      g.strokeStyle = isMeeting ? '#059669' : isBusy ? '#46658a' : '#1d5fb8';
       g.lineWidth = 1.9;
       g.stroke();
     } else {
       // Dim Classroom Dusk
-      g.fillStyle = isBusy ? '#ffd17a' : '#f08843';
+      g.fillStyle = isMeeting ? '#6ee7b7' : isBusy ? '#ffd17a' : '#f08843';
       g.beginPath();
       g.arc(14, 16, 10, 0, Math.PI * 2);
       g.fill();
       drawOtoMark(g, 14, 16, 15, '#1b0f0a', sway);
 
       g.beginPath();
-      for (let x = 32; x <= w - 4; x += 2) {
-        const u = (x - 32) / (w - 36);
+      for (let x = waveStart; x <= waveEnd; x += 2) {
+        const u = (x - waveStart) / (waveEnd - waveStart);
         const env = Math.sin(u * Math.PI);
         const amp = isBusy ? 4.5 : 10.5 * energy;
         const y = 16 + Math.sin(x * 0.14 + t * 6.0) * amp * env;
-        if (x === 32) g.moveTo(x, y);
+        if (x === waveStart) g.moveTo(x, y);
         else g.lineTo(x, y);
       }
-      g.strokeStyle = isBusy ? '#ffd17a' : '#f08843';
+      g.strokeStyle = isMeeting ? '#6ee7b7' : isBusy ? '#ffd17a' : '#f08843';
       g.lineWidth = 2;
       g.stroke();
+    }
+
+    if (timerLabel) {
+      g.fillStyle =
+        theme === 'august-sky' ? '#0f223d' : theme === 'classroom-dusk' ? '#fbf1e6' : '#f4ede1';
+      g.font = '600 11px ui-monospace, Consolas, monospace';
+      g.textAlign = 'right';
+      g.textBaseline = 'middle';
+      g.fillText(timerLabel, w - 2, 16.5);
     }
   }
 
   drawPillToast(canvas: HTMLCanvasElement, theme: ArtThemeId, label: string): void {
     const dpr = window.devicePixelRatio || 1;
-    const w = 160;
+    const w = canvas.clientWidth || 150;
     const h = 32;
     if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
       canvas.width = Math.round(w * dpr);
@@ -880,9 +895,9 @@ export class ArtSceneState {
     drawOtoMark(g, 14, 16, 15, badgeInk, 0);
 
     g.fillStyle = textInk;
-    g.font = '600 13px system-ui, -apple-system, sans-serif';
+    g.font = '600 12.5px system-ui, -apple-system, sans-serif';
     g.textAlign = 'center';
     g.textBaseline = 'middle';
-    g.fillText(label, 95, 16.5);
+    g.fillText(label, Math.round((w + 26) / 2), 16.5, w - 34);
   }
 }

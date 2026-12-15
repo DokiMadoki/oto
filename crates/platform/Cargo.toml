@@ -1,6 +1,6 @@
 [package]
 name = "voice-flow-platform"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 description = "OS-specific hotkeys, audio capture, clipboard preservation, active window detection, and input injection"
 
@@ -15,6 +15,10 @@ voice-flow-core = { path = "../core" }
 windows = { version = "0.58", features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
+  "Win32_Media_Audio",
+  "Win32_Media_Audio_Endpoints",
+  "Win32_System_Com",
   "Win32_System_LibraryLoader",
   "Win32_System_Threading",
   "Win32_UI_Input_KeyboardAndMouse",

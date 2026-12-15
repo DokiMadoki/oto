@@ -12,6 +12,26 @@ use symphonia::core::probe::Hint;
 /// Target sample rate for Whisper and speech APIs.
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
 
+/// Options controlling VAD silence trimming, noise gating, and automatic gain normalization.
+#[derive(Debug, Clone, Copy)]
+pub struct AudioProcessingOptions {
+    pub trim_silence: bool,
+    pub vad_threshold: f32,
+    pub noise_gate: bool,
+    pub auto_gain: bool,
+}
+
+impl Default for AudioProcessingOptions {
+    fn default() -> Self {
+        Self {
+            trim_silence: true,
+            vad_threshold: 0.012,
+            noise_gate: false,
+            auto_gain: false,
+        }
+    }
+}
+
 /// Trim leading and trailing silence from a mono PCM float slice using 20ms RMS frames.
 /// Returns `&[]` if no frame exceeds `threshold_rms`.
 pub fn trim_silence_mono(
@@ -59,23 +79,75 @@ pub fn trim_silence_mono(
     }
 }
 
-/// Encode interleaved float PCM samples into a 16 kHz mono 16-bit PCM WAV buffer.
-pub fn encode_wav_16k_mono(samples: &[f32], source_rate: u32, channels: u16) -> Vec<u8> {
-    encode_wav_16k_mono_with_trim(samples, source_rate, channels, false)
+/// Attenuate 20 ms frames below `threshold_rms * 0.75` toward 0.08 gain to reduce background hum.
+pub fn apply_soft_noise_gate(mono: &mut [f32], sample_rate: u32, threshold_rms: f32) {
+    if mono.is_empty() || sample_rate == 0 || threshold_rms <= 0.0 {
+        return;
+    }
+    let gate_thresh = threshold_rms * 0.75;
+    let frame_len = ((sample_rate as usize) / 50).max(1);
+    let mut gain = 1.0f32;
+    for chunk in mono.chunks_mut(frame_len) {
+        let sum_sq: f32 = chunk
+            .iter()
+            .map(|&s| {
+                let v = if s.is_finite() { s } else { 0.0 };
+                v * v
+            })
+            .sum();
+        let rms = (sum_sq / chunk.len() as f32).sqrt();
+        let target = if rms < gate_thresh { 0.08 } else { 1.0 };
+        gain += (target - gain) * 0.35;
+        for s in chunk.iter_mut() {
+            if s.is_finite() {
+                *s *= gain;
+            } else {
+                *s = 0.0;
+            }
+        }
+    }
 }
 
-/// Encode interleaved float PCM samples into a 16 kHz mono 16-bit PCM WAV buffer,
-/// optionally trimming leading and trailing silence via VAD.
-pub fn encode_wav_16k_mono_with_trim(
-    samples: &[f32],
-    source_rate: u32,
-    channels: u16,
-    trim_silence: bool,
-) -> Vec<u8> {
-    let ch = channels.max(1) as usize;
-    let src_rate = source_rate.max(1);
+/// Normalize speech RMS toward ~0.14 with a soft peak limiter to avoid harsh clipping.
+pub fn apply_auto_gain(mono: &mut [f32]) {
+    if mono.is_empty() {
+        return;
+    }
+    let mut sum_sq = 0.0f64;
+    let mut active_count = 0usize;
+    for &s in mono.iter() {
+        if s.is_finite() && s.abs() > 0.004 {
+            let v = s as f64;
+            sum_sq += v * v;
+            active_count += 1;
+        }
+    }
+    if active_count == 0 {
+        return;
+    }
+    let rms = (sum_sq / active_count as f64).sqrt() as f32;
+    if rms <= 0.002 {
+        return;
+    }
+    let gain = (0.14 / rms).clamp(0.5, 6.0);
+    for s in mono.iter_mut() {
+        if !s.is_finite() {
+            *s = 0.0;
+            continue;
+        }
+        let boosted = *s * gain;
+        let abs = boosted.abs();
+        *s = if abs > 0.88 {
+            boosted.signum() * (0.88 + (abs - 0.88) / (1.0 + (abs - 0.88) * 4.0))
+                .min(0.99)
+        } else {
+            boosted
+        };
+    }
+}
 
-    // Downmix interleaved channels to mono f32.
+fn downmix_to_mono(samples: &[f32], channels: u16) -> Vec<f32> {
+    let ch = channels.max(1) as usize;
     let mono_len = samples.len() / ch;
     let mut mono = Vec::with_capacity(mono_len);
     if ch == 1 {
@@ -86,44 +158,61 @@ pub fn encode_wav_16k_mono_with_trim(
             mono.push(sum / ch as f32);
         }
     }
+    mono
+}
 
-    let active_mono: &[f32] = if trim_silence {
-        trim_silence_mono(&mono, src_rate, 0.012, 220)
-    } else {
-        &mono
-    };
+/// Resample interleaved PCM float samples to 16 kHz mono f32.
+pub fn resample_to_16k_mono(samples: &[f32], source_rate: u32, channels: u16) -> Vec<f32> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let src_rate = source_rate.max(1);
+    let mono = downmix_to_mono(samples, channels);
+    if mono.is_empty() || src_rate == TARGET_SAMPLE_RATE {
+        return mono;
+    }
 
-    // Resample to 16 kHz using box-averaging / linear interpolation.
-    let pcm: Vec<i16> = if active_mono.is_empty() {
-        Vec::new()
-    } else if src_rate == TARGET_SAMPLE_RATE {
-        active_mono.iter().map(|&s| float_to_i16(s)).collect()
-    } else {
-        let ratio = src_rate as f64 / TARGET_SAMPLE_RATE as f64;
-        let out_len = ((active_mono.len() as f64) / ratio).floor() as usize;
-        let mut out = Vec::with_capacity(out_len);
-        for i in 0..out_len {
-            let start_f = i as f64 * ratio;
-            let end_f = (i + 1) as f64 * ratio;
-            let start = (start_f.floor() as usize).min(active_mono.len() - 1);
-            let end = (end_f.floor() as usize).clamp(start + 1, active_mono.len());
-            if ratio >= 1.0 {
-                let mut acc = 0.0f32;
-                for &s in &active_mono[start..end] {
-                    acc += s;
-                }
-                out.push(float_to_i16(acc / (end - start) as f32));
-            } else {
-                let idx0 = start;
-                let idx1 = (idx0 + 1).min(active_mono.len() - 1);
-                let frac = (start_f - idx0 as f64) as f32;
-                let interp = active_mono[idx0] * (1.0 - frac) + active_mono[idx1] * frac;
-                out.push(float_to_i16(interp));
+    let ratio = src_rate as f64 / TARGET_SAMPLE_RATE as f64;
+    let out_len = ((mono.len() as f64) / ratio).floor() as usize;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let start_f = i as f64 * ratio;
+        let end_f = (i + 1) as f64 * ratio;
+        let start = (start_f.floor() as usize).min(mono.len() - 1);
+        let end = (end_f.floor() as usize).clamp(start + 1, mono.len());
+        if ratio >= 1.0 {
+            let mut acc = 0.0f32;
+            for &s in &mono[start..end] {
+                acc += s;
             }
+            out.push(acc / (end - start) as f32);
+        } else {
+            let idx0 = start;
+            let idx1 = (idx0 + 1).min(mono.len() - 1);
+            let frac = (start_f - idx0 as f64) as f32;
+            out.push(mono[idx0] * (1.0 - frac) + mono[idx1] * frac);
         }
-        out
+    }
+    out
+}
+
+fn encode_mono_16k_wav(mono_16k: &[f32], opts: AudioProcessingOptions) -> Vec<u8> {
+    let mut buf = mono_16k.to_vec();
+    let threshold = opts.vad_threshold.clamp(0.002, 0.08);
+    if opts.noise_gate {
+        apply_soft_noise_gate(&mut buf, TARGET_SAMPLE_RATE, threshold);
+    }
+    if opts.auto_gain {
+        apply_auto_gain(&mut buf);
+    }
+
+    let active_mono: &[f32] = if opts.trim_silence {
+        trim_silence_mono(&buf, TARGET_SAMPLE_RATE, threshold, 220)
+    } else {
+        &buf
     };
 
+    let pcm: Vec<i16> = active_mono.iter().map(|&s| float_to_i16(s)).collect();
     let data_bytes = (pcm.len() * 2) as u32;
     let mut wav = Vec::with_capacity(44 + data_bytes as usize);
 
@@ -146,6 +235,64 @@ pub fn encode_wav_16k_mono_with_trim(
     }
 
     wav
+}
+
+/// Encode interleaved float PCM samples into a 16 kHz mono 16-bit PCM WAV buffer.
+pub fn encode_wav_16k_mono(samples: &[f32], source_rate: u32, channels: u16) -> Vec<u8> {
+    encode_wav_16k_mono_with_trim(samples, source_rate, channels, false)
+}
+
+/// Encode interleaved float PCM samples into a 16 kHz mono 16-bit PCM WAV buffer,
+/// optionally trimming leading and trailing silence via VAD.
+pub fn encode_wav_16k_mono_with_trim(
+    samples: &[f32],
+    source_rate: u32,
+    channels: u16,
+    trim_silence: bool,
+) -> Vec<u8> {
+    encode_wav_16k_mono_processed(
+        samples,
+        source_rate,
+        channels,
+        AudioProcessingOptions {
+            trim_silence,
+            ..AudioProcessingOptions::default()
+        },
+    )
+}
+
+/// Encode interleaved float PCM samples into a 16 kHz mono 16-bit PCM WAV buffer with configurable DSP.
+pub fn encode_wav_16k_mono_processed(
+    samples: &[f32],
+    source_rate: u32,
+    channels: u16,
+    opts: AudioProcessingOptions,
+) -> Vec<u8> {
+    let mono_16k = resample_to_16k_mono(samples, source_rate, channels);
+    encode_mono_16k_wav(&mono_16k, opts)
+}
+
+/// Mix microphone and system loopback streams into a single 16 kHz mono 16-bit PCM WAV buffer.
+pub fn mix_mono_streams_to_wav_16k(
+    mic_samples: &[f32],
+    mic_rate: u32,
+    mic_ch: u16,
+    sys_samples: &[f32],
+    sys_rate: u32,
+    sys_ch: u16,
+    opts: AudioProcessingOptions,
+) -> Vec<u8> {
+    let mic_16k = resample_to_16k_mono(mic_samples, mic_rate, mic_ch);
+    let sys_16k = resample_to_16k_mono(sys_samples, sys_rate, sys_ch);
+    let total_len = mic_16k.len().max(sys_16k.len());
+    let mut mixed = Vec::with_capacity(total_len);
+    for i in 0..total_len {
+        let m = mic_16k.get(i).copied().unwrap_or(0.0) * 0.85;
+        let s = sys_16k.get(i).copied().unwrap_or(0.0) * 0.75;
+        let sum = (m + s).clamp(-0.99, 0.99);
+        mixed.push(sum);
+    }
+    encode_mono_16k_wav(&mixed, opts)
 }
 
 /// Extract normalized `-1.0..=1.0` f32 PCM samples from a 16-bit PCM WAV buffer.
@@ -415,5 +562,41 @@ mod tests {
             assert_eq!(&chunk[0..4], b"RIFF");
             assert!((wav_duration_secs(chunk) - 1.0).abs() < 0.05);
         }
+    }
+
+    #[test]
+    fn noise_gate_and_auto_gain_process_cleanly() {
+        let mut quiet = vec![0.002f32; 1600];
+        apply_soft_noise_gate(&mut quiet, 16_000, 0.012);
+        assert!(quiet.iter().all(|&s| s.abs() < 0.0018));
+
+        let mut speech = (0..3200)
+            .map(|i| ((i as f32) * 0.05).sin() * 0.02)
+            .collect::<Vec<_>>();
+        apply_auto_gain(&mut speech);
+        let after = compute_rms(&speech);
+        assert!(after > 0.2);
+    }
+
+    #[test]
+    fn mixes_mic_and_system_audio_to_16k_wav() {
+        let mic = vec![0.25f32; 48_000];
+        let sys = vec![0.20f32; 48_000 * 2];
+        let wav = mix_mono_streams_to_wav_16k(
+            &mic,
+            48_000,
+            1,
+            &sys,
+            48_000,
+            2,
+            AudioProcessingOptions {
+                trim_silence: false,
+                ..AudioProcessingOptions::default()
+            },
+        );
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert!((wav_duration_secs(&wav) - 1.0).abs() < 0.02);
+        let decoded = decode_wav_16k_f32(&wav).unwrap();
+        assert!(decoded[100] > 0.30);
     }
 }

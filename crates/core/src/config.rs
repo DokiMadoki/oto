@@ -29,6 +29,8 @@ pub enum LlmProviderKind {
     Gemini,
     #[serde(rename = "openrouter")]
     OpenRouter,
+    #[serde(rename = "local_llm")]
+    LocalLlm,
     None,
 }
 
@@ -132,6 +134,20 @@ pub struct Snippet {
     pub text: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// User-defined named custom writing style preset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomStylePreset {
+    pub id: String,
+    pub name: String,
+    pub instructions: String,
+    #[serde(default = "default_true")]
+    pub in_cycle: bool,
+}
+
 /// Per-application automatic style rule matched against process name or window title.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppStyleRule {
@@ -139,11 +155,13 @@ pub struct AppStyleRule {
     pub name: String,
     pub match_pattern: String,
     pub mode: StyleMode,
+    #[serde(default)]
+    pub custom_style_id: Option<String>,
     pub enabled: bool,
 }
 
 /// Application configuration. Intentionally contains NO API key or secret fields.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub stt_provider: SttProviderKind,
@@ -157,24 +175,37 @@ pub struct AppConfig {
     pub openrouter_stt_model: String,
     pub openrouter_llm_model: String,
     pub openrouter_command_model: String,
+    pub local_llm_base_url: String,
+    pub local_llm_model: String,
     pub local_whisper_exe: String,
     pub local_whisper_args: Vec<String>,
     pub language: String,
+    pub translate_to: String,
     pub hold_keys: Vec<String>,
+    pub undo_paste_keys: Vec<String>,
     pub mic_name: Option<String>,
     pub mode: StyleMode,
+    pub active_custom_style_id: Option<String>,
+    pub excluded_cycle_styles: Vec<String>,
     pub custom_instructions: String,
     pub wake_name: String,
     pub hands_free: bool,
     pub auto_paste: bool,
     pub restore_clipboard: bool,
     pub trim_silence: bool,
+    pub vad_threshold: f32,
+    pub noise_gate: bool,
+    pub auto_gain: bool,
+    pub auto_pause_media: bool,
+    pub context_aware_cleanup: bool,
+    pub include_clipboard_context: bool,
     pub sound_cues: bool,
     pub auto_app_styles: bool,
     pub launch_at_startup: bool,
     pub offline_model_id: String,
     pub theme: String,
     pub style_cycle_keys: Vec<String>,
+    pub pill_position: Option<(i32, i32)>,
     pub update_repo: String,
 }
 
@@ -192,6 +223,8 @@ impl Default for AppConfig {
             openrouter_stt_model: "google/gemini-2.5-flash".to_string(),
             openrouter_llm_model: "google/gemini-2.5-flash-lite".to_string(),
             openrouter_command_model: "google/gemini-2.5-flash".to_string(),
+            local_llm_base_url: "http://localhost:11434/v1".to_string(),
+            local_llm_model: "llama3.2:3b".to_string(),
             local_whisper_exe: "whisper-cli".to_string(),
             local_whisper_args: vec![
                 "-m".to_string(),
@@ -202,15 +235,29 @@ impl Default for AppConfig {
                 "-np".to_string(),
             ],
             language: "en".to_string(),
+            translate_to: String::new(),
             hold_keys: vec!["ControlLeft".to_string(), "AltLeft".to_string()],
+            undo_paste_keys: vec![
+                "AltLeft".to_string(),
+                "ShiftLeft".to_string(),
+                "KeyZ".to_string(),
+            ],
             mic_name: None,
             mode: StyleMode::Clean,
+            active_custom_style_id: None,
+            excluded_cycle_styles: Vec::new(),
             custom_instructions: "Write concisely with clear sentences and no filler.".to_string(),
             wake_name: "Oto".to_string(),
             hands_free: true,
             auto_paste: true,
             restore_clipboard: true,
             trim_silence: true,
+            vad_threshold: 0.012,
+            noise_gate: false,
+            auto_gain: false,
+            auto_pause_media: false,
+            context_aware_cleanup: false,
+            include_clipboard_context: false,
             sound_cues: true,
             auto_app_styles: true,
             launch_at_startup: false,
@@ -221,6 +268,7 @@ impl Default for AppConfig {
                 "ShiftLeft".to_string(),
                 "KeyO".to_string(),
             ],
+            pill_position: None,
             update_repo: "DokiMadoki/oto".to_string(),
         }
     }
@@ -237,8 +285,12 @@ pub struct HistoryEntry {
     pub raw_words: usize,
     pub duration_secs: f64,
     pub mode: StyleMode,
+    #[serde(default)]
+    pub custom_style_name: Option<String>,
     pub app_name: Option<String>,
     pub stt_provider: SttProviderKind,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 /// Audio usage entry for tracking provider quotas.
@@ -257,6 +309,8 @@ pub struct PersistedState {
     pub dictionary: Vec<DictEntry>,
     pub snippets: Vec<Snippet>,
     pub app_rules: Vec<AppStyleRule>,
+    #[serde(default)]
+    pub custom_styles: Vec<CustomStylePreset>,
     pub history: Vec<HistoryEntry>,
     pub usage: Vec<UsageRecord>,
 }
@@ -285,6 +339,7 @@ impl Default for PersistedState {
                     .to_string(),
             }],
             app_rules: default_app_rules(),
+            custom_styles: Vec::new(),
             history: Vec::new(),
             usage: Vec::new(),
         }
@@ -298,6 +353,7 @@ pub fn default_app_rules() -> Vec<AppStyleRule> {
             name: "Messaging Apps".to_string(),
             match_pattern: "slack|discord|whatsapp|telegram|teams".to_string(),
             mode: StyleMode::Chat,
+            custom_style_id: None,
             enabled: true,
         },
         AppStyleRule {
@@ -305,6 +361,7 @@ pub fn default_app_rules() -> Vec<AppStyleRule> {
             name: "Email Clients".to_string(),
             match_pattern: "outlook|thunderbird|gmail|mail".to_string(),
             mode: StyleMode::Email,
+            custom_style_id: None,
             enabled: true,
         },
         AppStyleRule {
@@ -313,6 +370,7 @@ pub fn default_app_rules() -> Vec<AppStyleRule> {
             match_pattern: "code.exe|cursor|windsurf|windowsterminal|wezterm|chatgpt|claude"
                 .to_string(),
             mode: StyleMode::Prompt,
+            custom_style_id: None,
             enabled: true,
         },
         AppStyleRule {
@@ -320,6 +378,7 @@ pub fn default_app_rules() -> Vec<AppStyleRule> {
             name: "Notes & Docs".to_string(),
             match_pattern: "obsidian|notion|onenote|logseq".to_string(),
             mode: StyleMode::Notes,
+            custom_style_id: None,
             enabled: true,
         },
     ]
@@ -334,6 +393,8 @@ pub struct BackupBundle {
     pub dictionary: Vec<DictEntry>,
     pub snippets: Vec<Snippet>,
     pub app_rules: Vec<AppStyleRule>,
+    #[serde(default)]
+    pub custom_styles: Vec<CustomStylePreset>,
     pub history: Vec<HistoryEntry>,
 }
 
@@ -348,6 +409,7 @@ impl BackupBundle {
             dictionary: state.dictionary.clone(),
             snippets: state.snippets.clone(),
             app_rules: state.app_rules.clone(),
+            custom_styles: state.custom_styles.clone(),
             history: state.history.clone(),
         }
     }
@@ -357,6 +419,7 @@ impl BackupBundle {
         state.dictionary = self.dictionary;
         state.snippets = self.snippets;
         state.app_rules = self.app_rules;
+        state.custom_styles = self.custom_styles;
         state.history = self.history;
     }
 }

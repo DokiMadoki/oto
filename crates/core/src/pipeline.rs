@@ -9,17 +9,33 @@ pub struct ActiveAppContext {
     pub window_title: String,
 }
 
-/// Resolve the effective style mode and optionally the name of the matched per-app rule.
-pub fn resolve_effective_mode(
+/// Resolve the effective style mode, matched rule name, and optional custom style ID.
+pub fn resolve_effective_mode_full(
     config: &AppConfig,
     rules: &[AppStyleRule],
     active_app: Option<&ActiveAppContext>,
-) -> (StyleMode, Option<String>) {
+) -> (StyleMode, Option<String>, Option<String>) {
     if !config.auto_app_styles {
-        return (config.mode, None);
+        return (
+            config.mode,
+            None,
+            if config.mode == StyleMode::Custom {
+                config.active_custom_style_id.clone()
+            } else {
+                None
+            },
+        );
     }
     let Some(app) = active_app else {
-        return (config.mode, None);
+        return (
+            config.mode,
+            None,
+            if config.mode == StyleMode::Custom {
+                config.active_custom_style_id.clone()
+            } else {
+                None
+            },
+        );
     };
 
     let proc_lower = app.process_name.to_lowercase();
@@ -39,11 +55,98 @@ pub fn resolve_effective_mode(
                 proc_lower.contains(&needle) || title_lower.contains(&needle)
             });
         if matched {
-            return (rule.mode, Some(rule.name.clone()));
+            return (
+                rule.mode,
+                Some(rule.name.clone()),
+                if rule.mode == StyleMode::Custom {
+                    rule.custom_style_id.clone()
+                } else {
+                    None
+                },
+            );
         }
     }
 
-    (config.mode, None)
+    (
+        config.mode,
+        None,
+        if config.mode == StyleMode::Custom {
+            config.active_custom_style_id.clone()
+        } else {
+            None
+        },
+    )
+}
+
+/// Resolve the effective style mode and optionally the name of the matched per-app rule.
+pub fn resolve_effective_mode(
+    config: &AppConfig,
+    rules: &[AppStyleRule],
+    active_app: Option<&ActiveAppContext>,
+) -> (StyleMode, Option<String>) {
+    let (mode, rule, _) = resolve_effective_mode_full(config, rules, active_app);
+    (mode, rule)
+}
+
+/// Detect whole-utterance voice commands that undo the last paste ("scratch that", "undo that", etc.).
+pub fn is_undo_voice_command(raw: &str) -> bool {
+    let cleaned = raw
+        .trim()
+        .trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace())
+        .to_ascii_lowercase();
+    matches!(
+        cleaned.as_str(),
+        "scratch that" | "undo that" | "undo last dictation" | "undo last paste"
+    )
+}
+
+/// Return human-readable display name for common ISO language codes.
+pub fn language_display_name(code: &str) -> &str {
+    let trimmed = code.trim();
+    if trimmed.eq_ignore_ascii_case("en") {
+        "English"
+    } else if trimmed.eq_ignore_ascii_case("es") {
+        "Spanish"
+    } else if trimmed.eq_ignore_ascii_case("fr") {
+        "French"
+    } else if trimmed.eq_ignore_ascii_case("de") {
+        "German"
+    } else if trimmed.eq_ignore_ascii_case("pt") {
+        "Portuguese"
+    } else if trimmed.eq_ignore_ascii_case("ko") {
+        "Korean"
+    } else if trimmed.eq_ignore_ascii_case("ja") {
+        "Japanese"
+    } else if trimmed.eq_ignore_ascii_case("zh") {
+        "Chinese"
+    } else if trimmed.eq_ignore_ascii_case("hi") {
+        "Hindi"
+    } else {
+        trimmed
+    }
+}
+
+/// Sanitize optional clipboard context before sending it to an LLM, filtering secret-like values.
+pub fn sanitize_clipboard_context(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    const SECRET_MARKERS: &[&str] = &[
+        "sk-",
+        "gsk_",
+        "AIza",
+        "ghp_",
+        "github_pat_",
+        "xoxb-",
+        "eyJ",
+        "Bearer ",
+        "-----BEGIN ",
+    ];
+    if SECRET_MARKERS.iter().any(|m| trimmed.contains(m)) {
+        return None;
+    }
+    Some(trimmed.chars().take(400).collect())
 }
 
 /// Detect Command Mode wake phrase (e.g. "Hey Flow, make this more formal") and extract instruction.
@@ -193,6 +296,31 @@ pub fn needs_ai_cleanup(text: &str, mode: StyleMode, llm_provider: LlmProviderKi
 
 const SMART_CLEANUP_RULES: &str = r#"Also: if the speaker corrects themselves ("actually", "I mean", "no wait", "scratch that"), keep only the corrected version. If they list things with number or sequence words ("one ... two ...", "first ... second ..."), format them as a numbered list with one item per line. Keep the tokens [[NL]] and [[NP]] exactly as written."#;
 
+/// Decide whether an utterance benefits from an LLM cleanup pass, including translation.
+pub fn needs_ai_cleanup_with_translate(
+    text: &str,
+    mode: StyleMode,
+    llm_provider: LlmProviderKind,
+    translate_to: &str,
+) -> bool {
+    if llm_provider != LlmProviderKind::None
+        && !translate_to.trim().is_empty()
+        && mode != StyleMode::Raw
+    {
+        return true;
+    }
+    needs_ai_cleanup(text, mode, llm_provider)
+}
+
+/// Optional contextual hints passed into cleanup prompt construction.
+#[derive(Debug, Clone, Default)]
+pub struct CleanupContext<'a> {
+    pub custom_instructions_override: Option<&'a str>,
+    pub translate_to: Option<&'a str>,
+    pub active_app: Option<&'a ActiveAppContext>,
+    pub clipboard_snippet: Option<&'a str>,
+}
+
 /// Build prompt for LLM style cleanup.
 pub fn build_cleanup_prompt(
     text: &str,
@@ -200,8 +328,27 @@ pub fn build_cleanup_prompt(
     custom_instructions: &str,
     dict: &[DictEntry],
 ) -> String {
+    build_cleanup_prompt_with_context(
+        text,
+        mode,
+        custom_instructions,
+        dict,
+        &CleanupContext::default(),
+    )
+}
+
+/// Build prompt for LLM style cleanup with optional translation, active app, and clipboard context.
+pub fn build_cleanup_prompt_with_context(
+    text: &str,
+    mode: StyleMode,
+    custom_instructions: &str,
+    dict: &[DictEntry],
+    ctx: &CleanupContext<'_>,
+) -> String {
     let instruction = if mode == StyleMode::Custom {
-        custom_instructions
+        ctx.custom_instructions_override
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(custom_instructions)
     } else {
         mode.system_prompt()
     };
@@ -216,8 +363,146 @@ pub fn build_cleanup_prompt(
         terms.join(", ")
     };
 
+    let mut extras = Vec::new();
+    if let Some(target_lang) = ctx.translate_to.map(str::trim).filter(|s| !s.is_empty()) {
+        let lang_label = language_display_name(target_lang);
+        extras.push(format!(
+            "Translate the final output naturally into {lang_label} while applying the requested style."
+        ));
+    }
+    if let Some(app) = ctx.active_app {
+        if !app.process_name.is_empty() || !app.window_title.is_empty() {
+            extras.push(format!(
+                "Active app context (for terminology/disambiguation only): {} — {}",
+                app.process_name,
+                app.window_title.chars().take(120).collect::<String>()
+            ));
+        }
+    }
+    if let Some(clip) = ctx.clipboard_snippet.and_then(sanitize_clipboard_context) {
+        extras.push(format!(
+            "Clipboard reference context (do not copy verbatim unless referenced):\n\"\"\"{clip}\"\"\""
+        ));
+    }
+
+    let extra_block = if extras.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}", extras.join("\n"))
+    };
+
     format!(
-        "{instruction}\nSpell these terms exactly: {terms_str}.\nKeep any URLs or snippet text exactly as written. {SMART_CLEANUP_RULES}\nReturn ONLY the final text with no preamble, quotes, or explanation.\nDictated text:\n\"\"\"{text}\"\"\""
+        "{instruction}\nSpell these terms exactly: {terms_str}.\nKeep any URLs or snippet text exactly as written. {SMART_CLEANUP_RULES}{extra_block}\nReturn ONLY the final text with no preamble, quotes, or explanation.\nDictated text:\n\"\"\"{text}\"\"\""
+    )
+}
+
+/// Split a long transcript cleanly on sentence/whitespace boundaries into chunks of at most `max_chars`.
+pub fn split_transcript_chunks(text: &str, max_chars: usize) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let limit = max_chars.max(200);
+    if trimmed.chars().count() <= limit {
+        return vec![trimmed.to_string()];
+    }
+
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while start < trimmed.len() {
+        let rest = trimmed[start..].trim_start();
+        let skipped = trimmed[start..].len() - rest.len();
+        start += skipped;
+        if start >= trimmed.len() {
+            break;
+        }
+        if rest.chars().count() <= limit {
+            chunks.push(rest.to_string());
+            break;
+        }
+
+        // Byte index corresponding to `limit` characters.
+        let hard_end = rest
+            .char_indices()
+            .nth(limit)
+            .map(|(idx, _)| idx)
+            .unwrap_or(rest.len());
+        let window = &rest[..hard_end];
+
+        // Prefer sentence break in the second half of the window, then whitespace.
+        let min_split = hard_end / 2;
+        let split_at = window
+            .rmatch_indices(|c| matches!(c, '.' | '!' | '?' | '\n'))
+            .map(|(idx, pat)| idx + pat.len())
+            .find(|&pos| pos >= min_split)
+            .or_else(|| {
+                window
+                    .rfind(char::is_whitespace)
+                    .filter(|&pos| pos >= min_split)
+            })
+            .unwrap_or(hard_end);
+
+        let slice = rest[..split_at].trim();
+        if !slice.is_empty() {
+            chunks.push(slice.to_string());
+        }
+        start += split_at;
+    }
+    chunks
+}
+
+/// Build prompt to extract key factual notes from one chunk of a long meeting transcript.
+pub fn build_meeting_chunk_prompt(
+    chunk: &str,
+    part_idx: usize,
+    total_parts: usize,
+    dict: &[DictEntry],
+) -> String {
+    let terms: Vec<&str> = dict
+        .iter()
+        .map(|d| d.to.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let terms_str = if terms.is_empty() {
+        "(none)".to_string()
+    } else {
+        terms.join(", ")
+    };
+
+    format!(
+        "Extract concise bullet-point notes (topics discussed, decisions, action items, names, and numbers) from part {part_idx} of {total_parts} of a meeting transcript.\nKeep every fact accurate and spell these terms if relevant: {terms_str}.\nReturn ONLY bullet points with no preamble.\nTranscript part:\n\"\"\"{chunk}\"\"\""
+    )
+}
+
+/// Build prompt for structured meeting notes from a mixed mic + system audio transcript.
+pub fn build_meeting_notes_prompt(
+    transcript: &str,
+    dict: &[DictEntry],
+    translate_to: Option<&str>,
+) -> String {
+    let terms: Vec<&str> = dict
+        .iter()
+        .map(|d| d.to.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let terms_str = if terms.is_empty() {
+        "(none)".to_string()
+    } else {
+        terms.join(", ")
+    };
+    let lang_line = translate_to
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|code| {
+            format!(
+                "\nWrite the entire notes document in {}.",
+                language_display_name(code)
+            )
+        })
+        .unwrap_or_default();
+
+    format!(
+        "Turn this recorded meeting transcript into clear, accurate Markdown meeting notes using these exact sections:\n## Summary\n## Key Decisions\n## Action Items\n## Detailed Notes\n\nKeep every fact, number, owner, and technical term accurate. Spell these terms exactly: {terms_str}.{lang_line}\nReturn ONLY the Markdown notes with no preamble.\nTranscript:\n\"\"\"{transcript}\"\"\""
     )
 }
 
@@ -408,5 +693,61 @@ mod tests {
             StyleMode::Email,
             LlmProviderKind::None
         ));
+    }
+
+    #[test]
+    fn detects_undo_voice_commands_and_sanitizes_clipboard() {
+        assert!(is_undo_voice_command("Scratch that."));
+        assert!(is_undo_voice_command("  undo last paste! "));
+        assert!(!is_undo_voice_command("please scratch that idea from the list"));
+
+        assert_eq!(
+            sanitize_clipboard_context("  fn main() {} "),
+            Some("fn main() {}".to_string())
+        );
+        assert_eq!(sanitize_clipboard_context("sk-1234567890"), None);
+        assert_eq!(sanitize_clipboard_context("gsk_secret"), None);
+        assert_eq!(sanitize_clipboard_context("Bearer abcdef"), None);
+    }
+
+    #[test]
+    fn builds_context_translation_and_meeting_prompts() {
+        assert!(needs_ai_cleanup_with_translate(
+            "hola",
+            StyleMode::Clean,
+            LlmProviderKind::Groq,
+            "en"
+        ));
+        let app = ActiveAppContext {
+            process_name: "code.exe".to_string(),
+            window_title: "lib.rs - oto".to_string(),
+        };
+        let prompt = build_cleanup_prompt_with_context(
+            "bonjour",
+            StyleMode::Custom,
+            "Be concise.",
+            &[],
+            &CleanupContext {
+                custom_instructions_override: Some("Use bullet points."),
+                translate_to: Some("en"),
+                active_app: Some(&app),
+                clipboard_snippet: Some("Tauri v2 command"),
+            },
+        );
+        assert!(prompt.contains("Use bullet points."));
+        assert!(prompt.contains("Translate the final output naturally into English"));
+        assert!(prompt.contains("code.exe"));
+        assert!(prompt.contains("Tauri v2 command"));
+
+        let meeting = build_meeting_notes_prompt("We agreed to ship Friday.", &[], Some("ja"));
+        assert!(meeting.contains("## Action Items"));
+        assert!(meeting.contains("Japanese"));
+
+        let long_text = vec!["We discussed rollout steps and timelines."; 30].join(" ");
+        let chunks = split_transcript_chunks(&long_text, 250);
+        assert!(chunks.len() > 1);
+        assert!(chunks.iter().all(|c| c.chars().count() <= 250));
+        let chunk_prompt = build_meeting_chunk_prompt(&chunks[0], 1, chunks.len(), &[]);
+        assert!(chunk_prompt.contains("part 1 of"));
     }
 }

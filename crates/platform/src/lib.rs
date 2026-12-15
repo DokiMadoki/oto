@@ -40,7 +40,17 @@ pub enum HotkeyEvent {
     RecordingStart { locked: bool },
     RecordingStop,
     CycleStyle,
+    UndoLastPaste,
     HookStatus { ok: bool, message: String },
+}
+
+/// Work area bounds (excluding taskbar) of a display monitor in physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorWorkArea {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
 }
 
 /// Information about the currently focused application window.

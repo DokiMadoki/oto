@@ -1,15 +1,26 @@
 use crate::clipboard;
-use crate::{ActiveAppInfo, HotkeyEvent, PlatformError};
+use crate::{ActiveAppInfo, HotkeyEvent, MonitorWorkArea, PlatformError};
 use std::collections::HashSet;
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use std::ffi::c_void;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RPC_E_CHANGED_MODE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
+use windows::Win32::Media::Audio::{
+    eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
@@ -28,6 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const SYNTHETIC_TAG: usize = 0x5646_4C57; // "VFLW"
+const VK_MENU_MASK: u16 = 0xE8; // Unassigned Win32 VK used to cancel Alt/Win menu activation
 const DOUBLE_TAP_MAX_HOLD: Duration = Duration::from_millis(300);
 const DOUBLE_TAP_GAP: Duration = Duration::from_millis(550);
 const MAX_LOCKED_RECORDING: Duration = Duration::from_secs(600);
@@ -71,6 +83,7 @@ pub fn key_code_to_vk(code: &str) -> Option<u32> {
         "Backquote" => 0xC0,
         "BracketLeft" => 0xDB,
         "Backslash" => 0xDC,
+        "IntlBackslash" => 0xE2,
         "BracketRight" => 0xDD,
         "Quote" => 0xDE,
         "NumpadMultiply" => 0x6A,
@@ -118,9 +131,31 @@ fn is_modifier_vk(vk: u32) -> bool {
     (0xA0..=0xA5).contains(&vk) || vk == 0x5B || vk == 0x5C || (0x10..=0x12).contains(&vk)
 }
 
+#[inline]
+fn is_menu_or_win_vk(vk: u32) -> bool {
+    matches!(vk, 0x12 | 0xA4 | 0xA5 | 0x5B | 0x5C)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct KeyAction {
+    swallow: bool,
+    send_menu_mask: bool,
+}
+
+fn send_menu_mask_key() {
+    let inputs = [
+        kb_input(VK_MENU_MASK, false),
+        kb_input(VK_MENU_MASK, true),
+    ];
+    unsafe {
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
 struct HookRuntime {
     keys: Vec<u32>,
     cycle_keys: Vec<u32>,
+    undo_keys: Vec<u32>,
     watched_keys: HashSet<u32>,
     down: HashSet<u32>,
     swallowed: HashSet<u32>,
@@ -128,12 +163,13 @@ struct HookRuntime {
     paused: AtomicBool,
     combo_active: bool,
     cycle_active: bool,
+    undo_active: bool,
     recording: bool,
     locked: bool,
     stop_on_release: bool,
     press_started_at: Option<Instant>,
     last_short_tap_at: Option<Instant>,
-    callback: Arc<dyn Fn(HotkeyEvent) + Send + Sync>,
+    tx: Sender<HotkeyEvent>,
 }
 
 static ACTIVE_HOOK: OnceLock<Mutex<Option<Arc<Mutex<HookRuntime>>>>> = OnceLock::new();
@@ -142,8 +178,96 @@ fn hook_slot() -> &'static Mutex<Option<Arc<Mutex<HookRuntime>>>> {
     ACTIVE_HOOK.get_or_init(|| Mutex::new(None))
 }
 
+fn process_key_event(rt: &mut HookRuntime, vk: u32, is_down: bool, is_up: bool) -> KeyAction {
+    let mut action = KeyAction::default();
+    if rt.paused.load(Ordering::Relaxed) || !rt.watched_keys.contains(&vk) {
+        return action;
+    }
+
+    if is_down {
+        rt.down.insert(vk);
+        let standalone_hold = rt.keys.len() == 1 && rt.keys[0] == vk;
+        let standalone_cycle =
+            !rt.recording && rt.cycle_keys.len() == 1 && rt.cycle_keys[0] == vk;
+        let standalone_undo =
+            !rt.recording && rt.undo_keys.len() == 1 && rt.undo_keys[0] == vk;
+
+        let combo_non_mod = if !is_modifier_vk(vk) {
+            let hold_ready = rt.keys.contains(&vk)
+                && rt.keys.iter().all(|&k| k == vk || rt.down.contains(&k));
+            let cycle_ready = !rt.recording
+                && rt.cycle_keys.contains(&vk)
+                && rt
+                    .cycle_keys
+                    .iter()
+                    .all(|&k| k == vk || rt.down.contains(&k));
+            let undo_ready = !rt.recording
+                && rt.undo_keys.contains(&vk)
+                && rt
+                    .undo_keys
+                    .iter()
+                    .all(|&k| k == vk || rt.down.contains(&k));
+            hold_ready || cycle_ready || undo_ready
+        } else {
+            false
+        };
+
+        if standalone_hold || standalone_cycle || standalone_undo || combo_non_mod {
+            rt.swallowed.insert(vk);
+            action.swallow = true;
+        }
+    } else if is_up {
+        rt.down.remove(&vk);
+        if rt.swallowed.remove(&vk) {
+            action.swallow = true;
+        }
+    }
+
+    let was_combo_active = rt.combo_active;
+    let all_down = !rt.keys.is_empty() && rt.keys.iter().all(|k| rt.down.contains(k));
+    process_combo_transition(rt, all_down);
+    let combo_triggered = !was_combo_active && rt.combo_active;
+
+    let mut cycle_triggered = false;
+    let cycle_down = !rt.cycle_keys.is_empty()
+        && rt.cycle_keys.iter().all(|k| rt.down.contains(k));
+    if cycle_down && !rt.cycle_active {
+        rt.cycle_active = true;
+        if !rt.recording {
+            cycle_triggered = true;
+            let _ = rt.tx.send(HotkeyEvent::CycleStyle);
+        }
+    } else if !cycle_down {
+        rt.cycle_active = false;
+    }
+
+    let mut undo_triggered = false;
+    let undo_down = !rt.undo_keys.is_empty()
+        && rt.undo_keys.iter().all(|k| rt.down.contains(k));
+    if undo_down && !rt.undo_active {
+        rt.undo_active = true;
+        if !rt.recording {
+            undo_triggered = true;
+            let _ = rt.tx.send(HotkeyEvent::UndoLastPaste);
+        }
+    } else if !undo_down {
+        rt.undo_active = false;
+    }
+
+    if (combo_triggered || cycle_triggered || undo_triggered)
+        && rt
+            .down
+            .iter()
+            .any(|&k| is_menu_or_win_vk(k) && !rt.swallowed.contains(&k))
+    {
+        action.send_menu_mask = true;
+    }
+
+    action
+}
+
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let mut swallow = false;
+    let mut action = KeyAction::default();
 
     if code >= 0 {
         let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
@@ -156,59 +280,19 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             if let Ok(slot) = hook_slot().lock() {
                 if let Some(rt_arc) = slot.as_ref() {
                     if let Ok(mut rt) = rt_arc.lock() {
-                        if !rt.paused.load(Ordering::Relaxed) && rt.watched_keys.contains(&vk) {
-                            let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-                            let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-
-                            if is_down {
-                                rt.down.insert(vk);
-                                if !is_modifier_vk(vk) {
-                                    let hold_ready = rt.keys.contains(&vk)
-                                        && rt
-                                            .keys
-                                            .iter()
-                                            .all(|&k| k == vk || rt.down.contains(&k));
-                                    let cycle_ready = !rt.recording
-                                        && rt.cycle_keys.contains(&vk)
-                                        && rt
-                                            .cycle_keys
-                                            .iter()
-                                            .all(|&k| k == vk || rt.down.contains(&k));
-                                    if hold_ready || cycle_ready {
-                                        rt.swallowed.insert(vk);
-                                        swallow = true;
-                                    }
-                                }
-                            } else if is_up {
-                                rt.down.remove(&vk);
-                                if rt.swallowed.remove(&vk) {
-                                    swallow = true;
-                                }
-                            }
-
-                            let all_down = !rt.keys.is_empty()
-                                && rt.keys.iter().all(|k| rt.down.contains(k));
-                            process_combo_transition(&mut rt, all_down);
-
-                            let cycle_down = !rt.cycle_keys.is_empty()
-                                && rt.cycle_keys.iter().all(|k| rt.down.contains(k));
-                            if cycle_down && !rt.cycle_active {
-                                rt.cycle_active = true;
-                                if !rt.recording {
-                                    let cb = Arc::clone(&rt.callback);
-                                    cb(HotkeyEvent::CycleStyle);
-                                }
-                            } else if !cycle_down {
-                                rt.cycle_active = false;
-                            }
-                        }
+                        let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+                        let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+                        action = process_key_event(&mut rt, vk, is_down, is_up);
                     }
                 }
             }
         }
     }
 
-    if swallow {
+    if action.send_menu_mask {
+        send_menu_mask_key();
+    }
+    if action.swallow {
         return LRESULT(1);
     }
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
@@ -223,8 +307,7 @@ fn process_combo_transition(rt: &mut HookRuntime, all_down: bool) {
         } else if !rt.recording {
             rt.recording = true;
             rt.press_started_at = Some(now);
-            let cb = Arc::clone(&rt.callback);
-            cb(HotkeyEvent::RecordingStart { locked: false });
+            let _ = rt.tx.send(HotkeyEvent::RecordingStart { locked: false });
         }
     } else if !all_down && rt.combo_active {
         rt.combo_active = false;
@@ -234,8 +317,7 @@ fn process_combo_transition(rt: &mut HookRuntime, all_down: bool) {
                 rt.locked = false;
                 rt.stop_on_release = false;
                 rt.press_started_at = None;
-                let cb = Arc::clone(&rt.callback);
-                cb(HotkeyEvent::RecordingStop);
+                let _ = rt.tx.send(HotkeyEvent::RecordingStop);
             }
         } else if rt.recording {
             let held = rt
@@ -260,8 +342,7 @@ fn process_combo_transition(rt: &mut HookRuntime, all_down: bool) {
                 }
                 rt.recording = false;
                 rt.press_started_at = None;
-                let cb = Arc::clone(&rt.callback);
-                cb(HotkeyEvent::RecordingStop);
+                let _ = rt.tx.send(HotkeyEvent::RecordingStop);
             }
         }
     }
@@ -278,6 +359,7 @@ impl HotkeyListener {
     pub fn start(
         hold_keys: &[String],
         cycle_keys: &[String],
+        undo_keys: &[String],
         hands_free: bool,
         callback: Arc<dyn Fn(HotkeyEvent) + Send + Sync>,
     ) -> Result<Self, PlatformError> {
@@ -295,12 +377,29 @@ impl HotkeyListener {
             .iter()
             .filter_map(|c| key_code_to_vk(c))
             .collect();
+        let undo_vks: Vec<u32> = undo_keys
+            .iter()
+            .filter_map(|c| key_code_to_vk(c))
+            .collect();
         let mut watched_keys: HashSet<u32> = keys.iter().copied().collect();
         watched_keys.extend(cycle_vks.iter().copied());
+        watched_keys.extend(undo_vks.iter().copied());
+
+        let (tx, rx) = mpsc::channel::<HotkeyEvent>();
+        let dispatch_cb = Arc::clone(&callback);
+        thread::Builder::new()
+            .name("voiceflow-hotkey-dispatch".to_string())
+            .spawn(move || {
+                while let Ok(ev) = rx.recv() {
+                    dispatch_cb(ev);
+                }
+            })
+            .map_err(|e| PlatformError::Hotkey(format!("failed to spawn dispatch thread: {e}")))?;
 
         let runtime = Arc::new(Mutex::new(HookRuntime {
             keys,
             cycle_keys: cycle_vks,
+            undo_keys: undo_vks,
             watched_keys,
             down: HashSet::new(),
             swallowed: HashSet::new(),
@@ -308,12 +407,13 @@ impl HotkeyListener {
             paused: AtomicBool::new(false),
             combo_active: false,
             cycle_active: false,
+            undo_active: false,
             recording: false,
             locked: false,
             stop_on_release: false,
             press_started_at: None,
             last_short_tap_at: None,
-            callback: Arc::clone(&callback),
+            tx: tx.clone(),
         }));
 
         if let Ok(mut slot) = hook_slot().lock() {
@@ -323,7 +423,7 @@ impl HotkeyListener {
         let thread_id = Arc::new(AtomicU32::new(0));
         let tid_clone = Arc::clone(&thread_id);
         let rt_clone = Arc::clone(&runtime);
-        let cb_clone = Arc::clone(&callback);
+        let status_tx = tx;
 
         let join = thread::Builder::new()
             .name("voiceflow-hotkey".to_string())
@@ -336,7 +436,7 @@ impl HotkeyListener {
 
                 match hook {
                     Ok(hhook) => {
-                        cb_clone(HotkeyEvent::HookStatus {
+                        let _ = status_tx.send(HotkeyEvent::HookStatus {
                             ok: true,
                             message: "Native keyboard hook active".to_string(),
                         });
@@ -368,6 +468,11 @@ impl HotkeyListener {
                                     if !cycle_down && rt.cycle_active {
                                         rt.cycle_active = false;
                                     }
+                                    let undo_down = !rt.undo_keys.is_empty()
+                                        && rt.undo_keys.iter().all(|k| rt.down.contains(k));
+                                    if !undo_down && rt.undo_active {
+                                        rt.undo_active = false;
+                                    }
                                     if rt.locked {
                                         if let Some(started) = rt.press_started_at {
                                             if started.elapsed() > MAX_LOCKED_RECORDING {
@@ -375,8 +480,7 @@ impl HotkeyListener {
                                                 rt.locked = false;
                                                 rt.stop_on_release = false;
                                                 rt.press_started_at = None;
-                                                let cb = Arc::clone(&rt.callback);
-                                                cb(HotkeyEvent::RecordingStop);
+                                                let _ = rt.tx.send(HotkeyEvent::RecordingStop);
                                             }
                                         }
                                     }
@@ -392,7 +496,7 @@ impl HotkeyListener {
                         let _ = UnhookWindowsHookEx(hhook);
                     }
                     Err(e) => {
-                        cb_clone(HotkeyEvent::HookStatus {
+                        let _ = status_tx.send(HotkeyEvent::HookStatus {
                             ok: false,
                             message: format!("Keyboard hook failed: {e}"),
                         });
@@ -415,6 +519,8 @@ impl HotkeyListener {
                 rt.down.clear();
                 rt.swallowed.clear();
                 rt.combo_active = false;
+                rt.cycle_active = false;
+                rt.undo_active = false;
             }
         }
     }
@@ -573,6 +679,78 @@ pub fn send_copy() -> Result<(), PlatformError> {
     send_chord(0x11, 0x43)
 }
 
+/// Simulate Ctrl+Z using native Win32 `SendInput`.
+pub fn send_undo() -> Result<(), PlatformError> {
+    send_chord(0x11, 0x5A)
+}
+
+/// Toggle system media playback via `VK_MEDIA_PLAY_PAUSE`.
+pub fn send_media_play_pause() -> Result<(), PlatformError> {
+    const VK_MEDIA_PLAY_PAUSE: u16 = 0xB3;
+    let inputs = [
+        kb_input(VK_MEDIA_PLAY_PAUSE, false),
+        kb_input(VK_MEDIA_PLAY_PAUSE, true),
+    ];
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent != inputs.len() as u32 {
+        return Err(PlatformError::Input(
+            "SendInput media play/pause failed".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Return true if the default Windows render endpoint currently has active audio output.
+pub fn is_system_audio_playing() -> bool {
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let should_uninit = hr.is_ok();
+        if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+            return false;
+        }
+
+        let playing = (|| -> windows::core::Result<bool> {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let meter: IAudioMeterInformation = device.Activate(CLSCTX_ALL, None)?;
+            let peak = meter.GetPeakValue()?;
+            Ok(peak > 0.002)
+        })()
+        .unwrap_or(false);
+
+        if should_uninit {
+            CoUninitialize();
+        }
+        playing
+    }
+}
+
+/// Return the work area (excluding taskbar) of the monitor containing the foreground window.
+pub fn get_active_monitor_work_area() -> Option<MonitorWorkArea> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_invalid() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut info).as_bool() {
+            return None;
+        }
+        let r = info.rcWork;
+        Some(MonitorWorkArea {
+            x: r.left,
+            y: r.top,
+            width: r.right - r.left,
+            height: r.bottom - r.top,
+        })
+    }
+}
+
 /// Simulate Enter using native Win32 `SendInput`.
 pub fn send_enter() -> Result<(), PlatformError> {
     let inputs = [kb_input(0x0D, false), kb_input(0x0D, true)];
@@ -669,5 +847,197 @@ pub fn apply_window_chrome_theme(hwnd_isize: isize, dark: bool, border_rgb: (u8,
             &colorref as *const u32 as *const c_void,
             std::mem::size_of::<u32>() as u32,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_runtime(
+        hold_keys: Vec<u32>,
+        cycle_keys: Vec<u32>,
+    ) -> (HookRuntime, mpsc::Receiver<HotkeyEvent>) {
+        let (tx, rx) = mpsc::channel();
+        let mut watched_keys: HashSet<u32> = hold_keys.iter().copied().collect();
+        watched_keys.extend(cycle_keys.iter().copied());
+        let rt = HookRuntime {
+            keys: hold_keys,
+            cycle_keys,
+            undo_keys: Vec::new(),
+            watched_keys,
+            down: HashSet::new(),
+            swallowed: HashSet::new(),
+            hands_free: true,
+            paused: AtomicBool::new(false),
+            combo_active: false,
+            cycle_active: false,
+            undo_active: false,
+            recording: false,
+            locked: false,
+            stop_on_release: false,
+            press_started_at: None,
+            last_short_tap_at: None,
+            tx,
+        };
+        (rt, rx)
+    }
+
+    #[test]
+    fn key_code_to_vk_maps_expected_codes() {
+        assert_eq!(key_code_to_vk("AltRight"), Some(0xA5));
+        assert_eq!(key_code_to_vk("KeyO"), Some(0x4F));
+        assert_eq!(key_code_to_vk("AltLeft"), Some(0xA4));
+        assert_eq!(key_code_to_vk("ShiftLeft"), Some(0xA0));
+        assert_eq!(key_code_to_vk("IntlBackslash"), Some(0xE2));
+    }
+
+    #[test]
+    fn process_key_event_cycles_style_once_and_swallows_non_modifier() {
+        let hold = vec![key_code_to_vk("ControlLeft").unwrap(), key_code_to_vk("AltLeft").unwrap()];
+        let cycle = vec![key_code_to_vk("AltRight").unwrap(), key_code_to_vk("KeyO").unwrap()];
+        let (mut rt, rx) = test_runtime(hold, cycle);
+
+        // Press Right Alt (modifier -> not swallowed)
+        assert_eq!(
+            process_key_event(&mut rt, 0xA5, true, false),
+            KeyAction { swallow: false, send_menu_mask: false }
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Press O -> swallowed, emits CycleStyle once, and masks Alt menu bar
+        assert_eq!(
+            process_key_event(&mut rt, 0x4F, true, false),
+            KeyAction { swallow: true, send_menu_mask: true }
+        );
+        assert!(matches!(rx.try_recv(), Ok(HotkeyEvent::CycleStyle)));
+
+        // Auto-repeat O -> swallowed, does not emit again or re-mask
+        assert_eq!(
+            process_key_event(&mut rt, 0x4F, true, false),
+            KeyAction { swallow: true, send_menu_mask: false }
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Release O -> swallowed, resets cycle_active
+        assert_eq!(
+            process_key_event(&mut rt, 0x4F, false, true),
+            KeyAction { swallow: true, send_menu_mask: false }
+        );
+        assert!(!rt.cycle_active);
+
+        // Press O again while Right Alt still held -> emits CycleStyle & masks again
+        assert_eq!(
+            process_key_event(&mut rt, 0x4F, true, false),
+            KeyAction { swallow: true, send_menu_mask: true }
+        );
+        assert!(matches!(rx.try_recv(), Ok(HotkeyEvent::CycleStyle)));
+
+        // Release O and Right Alt
+        assert_eq!(
+            process_key_event(&mut rt, 0x4F, false, true),
+            KeyAction { swallow: true, send_menu_mask: false }
+        );
+        assert_eq!(
+            process_key_event(&mut rt, 0xA5, false, true),
+            KeyAction { swallow: false, send_menu_mask: false }
+        );
+
+        // While recording, cycle combo is ignored and not swallowed
+        rt.recording = true;
+        assert_eq!(
+            process_key_event(&mut rt, 0xA5, true, false),
+            KeyAction { swallow: false, send_menu_mask: false }
+        );
+        assert_eq!(
+            process_key_event(&mut rt, 0x4F, true, false),
+            KeyAction { swallow: false, send_menu_mask: false }
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn process_key_event_emits_undo_last_paste_once_and_swallows() {
+        let hold = vec![key_code_to_vk("ControlLeft").unwrap(), key_code_to_vk("AltLeft").unwrap()];
+        let (mut rt, rx) = test_runtime(hold, Vec::new());
+        let undo = vec![
+            key_code_to_vk("AltLeft").unwrap(),
+            key_code_to_vk("ShiftLeft").unwrap(),
+            key_code_to_vk("KeyZ").unwrap(),
+        ];
+        rt.watched_keys.extend(undo.iter().copied());
+        rt.undo_keys = undo;
+
+        assert!(!process_key_event(&mut rt, 0xA4, true, false).swallow);
+        assert!(!process_key_event(&mut rt, 0xA0, true, false).swallow);
+        assert_eq!(
+            process_key_event(&mut rt, 0x5A, true, false),
+            KeyAction { swallow: true, send_menu_mask: true }
+        );
+        assert!(matches!(rx.try_recv(), Ok(HotkeyEvent::UndoLastPaste)));
+        assert_eq!(
+            process_key_event(&mut rt, 0x5A, true, false),
+            KeyAction { swallow: true, send_menu_mask: false }
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            process_key_event(&mut rt, 0x5A, false, true),
+            KeyAction { swallow: true, send_menu_mask: false }
+        );
+        assert!(!rt.undo_active);
+    }
+
+    #[test]
+    fn standalone_modifier_hotkey_is_fully_swallowed_without_menu_mask() {
+        for vk in [key_code_to_vk("AltRight").unwrap(), key_code_to_vk("MetaRight").unwrap()] {
+            let (mut rt, rx) = test_runtime(vec![vk], Vec::new());
+
+            assert_eq!(
+                process_key_event(&mut rt, vk, true, false),
+                KeyAction { swallow: true, send_menu_mask: false }
+            );
+            assert!(matches!(rx.try_recv(), Ok(HotkeyEvent::RecordingStart { locked: false })));
+
+            assert_eq!(
+                process_key_event(&mut rt, vk, false, true),
+                KeyAction { swallow: true, send_menu_mask: false }
+            );
+            assert!(matches!(rx.try_recv(), Ok(HotkeyEvent::RecordingStop)));
+        }
+    }
+
+    #[test]
+    fn menu_mask_applies_only_to_unswallowed_alt_or_win_combos() {
+        // Ctrl + Alt talk combo (includes locked stop tap) masks Alt menu
+        let hold = vec![key_code_to_vk("ControlLeft").unwrap(), key_code_to_vk("AltLeft").unwrap()];
+        let (mut rt, rx) = test_runtime(hold, Vec::new());
+        assert_eq!(
+            process_key_event(&mut rt, 0xA2, true, false),
+            KeyAction { swallow: false, send_menu_mask: false }
+        );
+        assert_eq!(
+            process_key_event(&mut rt, 0xA4, true, false),
+            KeyAction { swallow: false, send_menu_mask: true }
+        );
+        assert!(matches!(rx.try_recv(), Ok(HotkeyEvent::RecordingStart { locked: false })));
+        assert!(!process_key_event(&mut rt, 0xA4, false, true).swallow);
+        assert!(!process_key_event(&mut rt, 0xA2, false, true).swallow);
+        assert!(matches!(rx.try_recv(), Ok(HotkeyEvent::RecordingStop)));
+
+        // Non-Alt/Win combo (Ctrl + Shift + O) never injects menu mask
+        let hold2 = vec![key_code_to_vk("F9").unwrap()];
+        let cycle2 = vec![
+            key_code_to_vk("ControlLeft").unwrap(),
+            key_code_to_vk("ShiftLeft").unwrap(),
+            key_code_to_vk("KeyO").unwrap(),
+        ];
+        let (mut rt2, rx2) = test_runtime(hold2, cycle2);
+        assert!(!process_key_event(&mut rt2, 0xA2, true, false).swallow);
+        assert!(!process_key_event(&mut rt2, 0xA0, true, false).swallow);
+        assert_eq!(
+            process_key_event(&mut rt2, 0x4F, true, false),
+            KeyAction { swallow: true, send_menu_mask: false }
+        );
+        assert!(matches!(rx2.try_recv(), Ok(HotkeyEvent::CycleStyle)));
     }
 }

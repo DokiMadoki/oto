@@ -26,9 +26,15 @@
             <span id="tbViewTitle">Home</span>
           </div>
           <div class="win-controls" aria-label="Window controls">
-            <button type="button" class="win-btn" id="winMinBtn" title="Minimize" aria-label="Minimize">&#8212;</button>
-            <button type="button" class="win-btn" id="winMaxBtn" title="Maximize" aria-label="Maximize">&#9633;</button>
-            <button type="button" class="win-btn close" id="winCloseBtn" title="Hide to tray" aria-label="Close">&times;</button>
+            <button type="button" class="win-btn" id="winMinBtn" title="Minimize" aria-label="Minimize">
+              <svg viewBox="0 0 12 12" width="12" height="12" fill="none" aria-hidden="true"><line x1="1.5" y1="6" x2="10.5" y2="6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" /></svg>
+            </button>
+            <button type="button" class="win-btn" id="winMaxBtn" title="Maximize" aria-label="Maximize">
+              <svg viewBox="0 0 12 12" width="12" height="12" fill="none" aria-hidden="true"><rect x="1.75" y="1.75" width="8.5" height="8.5" rx="0.75" stroke="currentColor" stroke-width="1.2" /></svg>
+            </button>
+            <button type="button" class="win-btn close" id="winCloseBtn" title="Hide to tray" aria-label="Close">
+              <svg viewBox="0 0 12 12" width="12" height="12" fill="none" aria-hidden="true"><path d="M2 2L10 10M10 2L2 10" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" /></svg>
+            </button>
           </div>
         </div>
       </header>
@@ -37,6 +43,7 @@
         <aside class="side">
           <nav class="nav" id="nav">
           <button data-v="home" aria-current="true">Home</button>
+          <button data-v="notes">Meetings &amp; Notes <span class="nav-count" id="notesNavCount" style="display:none">0</span></button>
           <button data-v="history">History</button>
           <button data-v="styles">Styles &amp; Rules</button>
           <button data-v="dict">Dictionary</button>
@@ -50,7 +57,7 @@
         </div>
       </aside>
 
-      <main>
+      <main id="mainPane" class="home-active">
         <div id="banner"></div>
 
         <section class="view on" id="v-home">
@@ -69,6 +76,7 @@
                     <div class="state-row">
                       <div class="state" id="stateTxt">Ready to listen</div>
                       <span class="badge" id="appBadge" style="display:none"></span>
+                      <span class="badge accent" id="translateBadge" style="display:none"></span>
                     </div>
                   </div>
                 </div>
@@ -80,44 +88,75 @@
             </div>
           </div>
 
-          <div class="usage" id="usageHome">
-            <div class="ur"><span>Last hour</span><div class="bar"><i id="uhBar"></i></div><em id="uhTxt">0 s / 120.0 min</em></div>
-            <div class="ur"><span>Last 24 hours</span><div class="bar"><i id="udBar"></i></div><em id="udTxt">0 s / 480.0 min</em></div>
-            <div class="small mute">Audio quota monitor (Groq free tier reference: 7,200 s/hr, 28,800 s/day).</div>
-          </div>
-
-          <div class="stats">
-            <div><b id="sWords">0</b><span>words this week</span></div>
-            <div><b id="sWpm">0</b><span>avg words / min</span></div>
-            <div><b id="sSaved">0m</b><span>saved vs typing</span></div>
-            <div><b id="sCount">0</b><span>dictations</span></div>
-          </div>
-
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px">
-            <h2 style="font-size:18px">Latest</h2>
-            <button id="repasteLastBtn" type="button" class="ghost small" style="min-height:30px;padding:0 10px">Re-paste last (3s)</button>
-          </div>
-          <div id="recentList"></div>
-
-          <div class="audio-drop-bar">
-            <div style="min-width:0;flex:1">
-              <strong style="font-size:13.5px">Drop Audio File to Notes</strong>
-              <div class="small mute" id="dropAudioStatus">Drop a .wav, .mp3, .m4a, .ogg, or .flac recording anywhere on Oto, or import a file.</div>
+          <div class="home-metrics">
+            <div class="stats">
+              <div><b id="sWords">0</b><span>words / wk</span></div>
+              <div><b id="sWpm">0</b><span>avg wpm</span></div>
+              <div><b id="sSaved">0m</b><span>saved</span></div>
+              <div><b id="sCount">0</b><span>dictations</span></div>
             </div>
-            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-              <select id="dropAudioModeSel" style="width:auto;min-width:120px" aria-label="Imported audio output style"></select>
-              <button id="importAudioBtn" type="button">Import audio file…</button>
+            <div class="usage" id="usageHome" title="Audio quota monitor (Groq free tier reference: 7,200 s/hr, 28,800 s/day)">
+              <div class="ur"><span>1h</span><div class="bar"><i id="uhBar"></i></div><em id="uhTxt">0 s / 120.0 min</em></div>
+              <div class="ur"><span>24h</span><div class="bar"><i id="udBar"></i></div><em id="udTxt">0 s / 480.0 min</em></div>
             </div>
+          </div>
+
+          <div class="home-history-box">
+            <div class="home-history-head">
+              <div style="display:flex;align-items:center;gap:8px">
+                <h2 style="font-size:17px">Latest</h2>
+                <span class="badge" id="recentCountBadge">0</span>
+              </div>
+              <div style="display:flex;gap:6px;align-items:center">
+                <button id="undoLastBtn" type="button" class="ghost small" style="min-height:30px;padding:0 10px" title="Send Ctrl+Z in target app after 3s">Undo last (3s)</button>
+                <button id="repasteLastBtn" type="button" class="ghost small" style="min-height:30px;padding:0 10px">Re-paste last (3s)</button>
+              </div>
+            </div>
+            <div class="home-history-scroll" id="recentList"></div>
+            <div class="home-history-foot">
+              <button id="goNotesBtn" type="button" class="ghost small">Meetings &amp; Notes &rarr;</button>
+              <button id="goFullHistoryBtn" type="button" class="ghost small">View full history &rarr;</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="view" id="v-notes">
+          <div class="head">
+            <h1>Meetings &amp; Notes</h1>
+            <div class="notes-head-acts">
+              <button type="button" id="notesMeetingBtn" class="primary small" title="Record mic + system audio for structured meeting notes">Record Meeting</button>
+              <select id="dropAudioModeSel" class="repolish-sel" aria-label="Imported audio output style"></select>
+              <button id="importAudioBtn" type="button" class="ghost small">Import audio…</button>
+            </div>
+          </div>
+          <div class="small mute notes-import-status" id="dropAudioStatus">Drop .wav, .mp3, .m4a, .ogg, or .flac files anywhere on Oto to generate notes.</div>
+          <div class="notes-workspace">
+            <aside class="notes-sidebar">
+              <input id="notesSearch" type="search" placeholder="Search meetings &amp; notes…" />
+              <div class="notes-filters" id="notesFilters">
+                <button type="button" class="chip" data-notes-filter="all" aria-pressed="true">All</button>
+                <button type="button" class="chip" data-notes-filter="meetings" aria-pressed="false">Meetings</button>
+                <button type="button" class="chip" data-notes-filter="notes" aria-pressed="false">Notes</button>
+                <button type="button" class="chip" data-notes-filter="pinned" aria-pressed="false">★ Pinned</button>
+              </div>
+              <div class="notes-list" id="notesList"></div>
+            </aside>
+            <div class="notes-reader" id="notesReader"></div>
           </div>
         </section>
 
         <section class="view" id="v-history">
           <div class="head">
             <h1>History</h1>
-            <div style="display:flex;gap:8px;align-items:center">
-              <input id="histSearch" placeholder="Search raw or polished text…" style="width:260px" />
-              <button id="clearHistBtn" class="ghost">Clear all</button>
+            <div class="hist-head-acts">
+              <button id="exportHistMdBtn" type="button" class="ghost">Export .md</button>
+              <button id="exportHistTxtBtn" type="button" class="ghost">Export .txt</button>
+              <button id="clearHistBtn" type="button" class="ghost danger-hover">Clear all</button>
             </div>
+          </div>
+          <div class="hist-toolbar">
+            <input id="histSearch" type="search" placeholder="Search raw or polished text…" />
+            <button id="pinFilterBtn" type="button" class="ghost" aria-pressed="false">★ Pinned only</button>
           </div>
           <div id="histList"></div>
         </section>
@@ -125,19 +164,29 @@
         <section class="view" id="v-styles">
           <div class="head">
             <h1>Styles &amp; App Rules</h1>
-            <p class="mute small" style="margin:0">Pick a default style or let active apps switch styles automatically.</p>
+            <p class="mute small" style="margin:0">Pick a default style, toggle which styles cycle, or create custom presets.</p>
           </div>
           <div class="modes" id="modeCards"></div>
           <label class="f">
-            Custom style instructions
-            <small>Used whenever Custom style is active.</small>
-            <textarea id="customTxt" rows="3"></textarea>
+            Default Custom style instructions
+            <small>Used when built-in Custom style (without a named preset) is active.</small>
+            <textarea id="customTxt" rows="2"></textarea>
           </label>
           <label class="f">
             Command Mode wake name
             <small>Start with “Hey <span id="wakePreview">Oto</span>, …” to rewrite selected text or generate text from a command.</small>
             <input id="wakeInput" />
           </label>
+
+          <h2 style="margin:26px 0 8px;font-size:18px">Named Custom Styles</h2>
+          <p class="mute small" style="margin:0 0 12px">Create reusable style presets (e.g. PR Review, Standup) and choose whether they join the Quick-Style cycle.</p>
+          <form class="add add-custom-style" id="customStyleForm">
+            <input id="csName" placeholder="Style name (e.g. PR Review)" required />
+            <input id="csInstr" placeholder="Instructions (e.g. Concise bullet points for code review)" required />
+            <label class="tog" style="margin:0;white-space:nowrap"><input type="checkbox" id="csInCycle" checked />In cycle</label>
+            <button class="primary" type="submit">Add style</button>
+          </form>
+          <div class="rows" id="customStyleRows"></div>
 
           <h2 style="margin:26px 0 8px;font-size:18px">Per-App Auto-Styles</h2>
           <p class="mute small" style="margin:0 0 12px">Matches against the foreground app process name or window title (separate multiple keywords with <code>|</code>).</p>
@@ -178,199 +227,384 @@
 
         <section class="view" id="v-settings">
           <div class="head">
-            <h1>Settings</h1>
-            <p class="mute small" style="margin:0" id="dataDirLbl"></p>
+            <div>
+              <h1>Settings</h1>
+              <p class="mute small" style="margin:6px 0 0">Tune Oto’s voice engine, shortcuts, and behavior.</p>
+            </div>
           </div>
 
-          <div class="set-grid">
-            <h2 style="border:0;margin-top:0;padding-top:0">Providers &amp; Models</h2>
-            <label class="f">
-              Speech-to-Text provider
-              <select id="sttProvider">
-                <option value="groq">Groq (whisper-large-v3-turbo)</option>
-                <option value="open_ai">OpenAI (gpt-4o-mini-transcribe / whisper-1)</option>
-                <option value="gemini">Google Gemini (audio multimodal)</option>
-                <option value="openrouter">OpenRouter (audio-capable model)</option>
-                <option value="offline">Built-in Offline Whisper (100% private, no API key)</option>
-                <option value="local">Local Whisper CLI (external binary)</option>
-              </select>
-            </label>
-            <label class="f">
-              AI Cleanup &amp; Command Mode
-              <select id="llmProvider">
-                <option value="groq">Groq (fast Llama cleanup)</option>
-                <option value="open_ai">OpenAI (gpt-4o-mini)</option>
-                <option value="gemini">Google Gemini (flash-lite)</option>
-                <option value="openrouter">OpenRouter (any model slug)</option>
-                <option value="none">Off (rule-based cleanup only)</option>
-              </select>
-            </label>
-            <label class="f">
-              Language
-              <select id="langSel">
-                <option value="en">English</option>
-                <option value="es">Spanish</option>
-                <option value="fr">French</option>
-                <option value="de">German</option>
-                <option value="pt">Portuguese</option>
-                <option value="ko">Korean</option>
-                <option value="ja">Japanese</option>
-                <option value="zh">Chinese</option>
-                <option value="hi">Hindi</option>
-                <option value="auto">Auto-detect</option>
-              </select>
-            </label>
-            <label class="f">
-              Theme preset
-              <select id="themeSel">
-                <option value="moonlit-engawa">Moonlit Engawa (Midnight Porch)</option>
-                <option value="august-sky">August Sky (Summer Clouds)</option>
-                <option value="classroom-dusk">Dim Classroom Dusk (5 PM Sunset)</option>
-              </select>
-            </label>
+          <div class="set-tabs" id="settingsTabs" role="tablist" aria-label="Settings sections">
+            <button type="button" role="tab" data-set-tab="general" aria-selected="true">General</button>
+            <button type="button" role="tab" data-set-tab="engines" aria-selected="false">Engines &amp; Keys</button>
+            <button type="button" role="tab" data-set-tab="audio" aria-selected="false">Audio &amp; AI</button>
+            <button type="button" role="tab" data-set-tab="system" aria-selected="false">System</button>
+          </div>
 
-            <label class="f">
-              Groq cleanup / command models
-              <small>Standard cleanup model / Command Mode model</small>
-              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-                <input id="groqLlmModel" placeholder="llama-3.1-8b-instant" />
-                <input id="groqCmdModel" placeholder="llama-3.3-70b-versatile" />
+          <div class="set-panel on" id="st-general" role="tabpanel">
+            <div class="set-card">
+              <div class="set-card-head">
+                <h3>Language, Microphone &amp; Theme</h3>
               </div>
-            </label>
-            <label class="f">
-              OpenAI / Gemini models
-              <small>OpenAI STT + LLM / Gemini STT + LLM</small>
-              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-                <input id="openaiSttModel" placeholder="gpt-4o-mini-transcribe" />
-                <input id="openaiLlmModel" placeholder="gpt-4o-mini" />
-                <input id="geminiSttModel" placeholder="gemini-2.5-flash" />
-                <input id="geminiLlmModel" placeholder="gemini-2.5-flash-lite" />
+              <div class="set-grid-2">
+                <label class="f">
+                  <span class="f-head">Spoken language</span>
+                  <select id="langSel">
+                    <option value="en">English</option>
+                    <option value="es">Spanish</option>
+                    <option value="fr">French</option>
+                    <option value="de">German</option>
+                    <option value="pt">Portuguese</option>
+                    <option value="ko">Korean</option>
+                    <option value="ja">Japanese</option>
+                    <option value="zh">Chinese</option>
+                    <option value="hi">Hindi</option>
+                    <option value="auto">Auto-detect</option>
+                  </select>
+                </label>
+                <label class="f">
+                  <span class="f-head">Translate output to <span class="help-tip align-end" tabindex="0" data-tip="Speak in your language and output cleaned text in the chosen target language." aria-label="Translation output info">?</span></span>
+                  <select id="translateSel">
+                    <option value="">Off (same language)</option>
+                    <option value="en">English</option>
+                    <option value="es">Spanish</option>
+                    <option value="fr">French</option>
+                    <option value="de">German</option>
+                    <option value="pt">Portuguese</option>
+                    <option value="ko">Korean</option>
+                    <option value="ja">Japanese</option>
+                    <option value="zh">Chinese</option>
+                    <option value="hi">Hindi</option>
+                  </select>
+                </label>
+                <label class="f">
+                  <span class="f-head">Microphone <span class="help-tip" tabindex="0" data-tip="Choose input device; click Refresh if you plugged one in." aria-label="Microphone info">?</span></span>
+                  <div style="display:flex;gap:8px">
+                    <select id="micSel" style="flex:1"><option value="">System default</option></select>
+                    <button id="refreshMicsBtn" type="button" class="ghost">Refresh</button>
+                  </div>
+                </label>
+                <label class="f">
+                  <span class="f-head">Theme preset</span>
+                  <select id="themeSel">
+                    <option value="moonlit-engawa">Moonlit Engawa (Midnight Porch)</option>
+                    <option value="august-sky">August Sky (Summer Clouds)</option>
+                    <option value="classroom-dusk">Dim Classroom Dusk (5 PM Sunset)</option>
+                  </select>
+                </label>
               </div>
-            </label>
+            </div>
 
-            <label class="f" style="grid-column:1/-1">
-              OpenRouter models (paste any OpenRouter model slug)
-              <small>STT requires an audio-capable model (e.g. <code>google/gemini-2.5-flash</code> or <code>openai/gpt-4o-audio-preview</code>). Cleanup &amp; Command Mode work with any chat model.</small>
-              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px">
-                <input id="openrouterSttModel" placeholder="STT: google/gemini-2.5-flash" />
-                <input id="openrouterLlmModel" placeholder="Cleanup: google/gemini-2.5-flash-lite" />
-                <input id="openrouterCmdModel" placeholder="Command: anthropic/claude-sonnet-4" />
+            <div class="set-card">
+              <div class="set-card-head">
+                <h3>Shortcuts &amp; Floating Pill</h3>
               </div>
-            </label>
-
-            <label class="f" style="grid-column:1/-1">
-              Local Whisper executable &amp; arguments (direct spawn — no shell)
-              <small>Arguments are passed directly as an array; <code>{file}</code> is replaced with the temporary 16 kHz WAV path.</small>
-              <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:8px">
-                <input id="localExe" placeholder="whisper-cli" />
-                <input id="localArgs" placeholder="-m C:\models\ggml-base.en.bin -f {file} -nt -np" />
+              <div class="set-grid-2">
+                <label class="f">
+                  <span class="f-head">Talk key shortcut <span class="help-tip" tabindex="0" data-tip="Click below, press a single key (e.g. Right Alt or F9) or combo (e.g. Ctrl + Alt). Escape cancels." aria-label="Talk key shortcut info">?</span></span>
+                  <button type="button" id="keyCaptureBtn" style="text-align:left">Left Ctrl + Left Alt</button>
+                </label>
+                <label class="f">
+                  <span class="f-head">Quick-Style cycle <span class="help-tip align-end" tabindex="0" data-tip="Cycle writing styles from anywhere and flash the active mode in the floating pill." aria-label="Quick-Style cycle info">?</span></span>
+                  <div style="display:flex;gap:8px">
+                    <button type="button" id="styleKeyCaptureBtn" style="flex:1;text-align:left">Left Alt + Left Shift + O</button>
+                    <button type="button" id="clearStyleKeyBtn" class="ghost">Disable</button>
+                  </div>
+                </label>
+                <label class="f">
+                  <span class="f-head">Undo last paste <span class="help-tip" tabindex="0" data-tip="Press anywhere to undo the last dictation paste (or say “scratch that”)." aria-label="Undo last paste info">?</span></span>
+                  <div style="display:flex;gap:8px">
+                    <button type="button" id="undoKeyCaptureBtn" style="flex:1;text-align:left">Left Alt + Left Shift + Z</button>
+                    <button type="button" id="clearUndoKeyBtn" class="ghost">Disable</button>
+                  </div>
+                </label>
+                <label class="f">
+                  <span class="f-head">Floating pill position <span class="help-tip align-end" tabindex="0" data-tip="Follows your active monitor automatically, or click Reposition pill to drag and pin a custom spot." aria-label="Floating pill position info">?</span></span>
+                  <div style="display:flex;gap:8px">
+                    <button type="button" id="pillDragBtn" style="flex:1">Reposition pill</button>
+                    <button type="button" id="pillResetPosBtn" class="ghost">Reset</button>
+                  </div>
+                </label>
               </div>
-            </label>
+            </div>
 
-            <div style="grid-column:1/-1;margin-top:8px">
-              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-                <h3 style="font-size:15px">Built-in Offline Whisper Models</h3>
+            <div class="set-card">
+              <div class="set-card-head">
+                <h3>Everyday Behavior</h3>
+              </div>
+              <div class="tog-grid">
+                <label class="tog"><input type="checkbox" id="chkHandsFree" />Hands-free double-tap lock</label>
+                <label class="tog"><input type="checkbox" id="chkAutoPaste" />Paste into active app automatically</label>
+                <label class="tog"><input type="checkbox" id="chkRestoreClip" />Save &amp; restore clipboard after paste</label>
+                <label class="tog"><input type="checkbox" id="chkAutoApp" />Per-app auto-styles</label>
+                <label class="tog"><input type="checkbox" id="chkSoundCues" />Subtle start/stop sound cues</label>
+                <label class="tog"><input type="checkbox" id="chkAutostart" />Launch at Windows startup (minimized)</label>
+              </div>
+            </div>
+          </div>
+
+          <div class="set-panel" id="st-engines" role="tabpanel">
+            <div class="set-card">
+              <div class="set-card-head">
+                <h3>Active Speech &amp; Cleanup Engines</h3>
+                <button type="button" id="toggleAllProvidersBtn" class="ghost small" style="min-height:30px;padding:0 10px">Show all providers</button>
+              </div>
+              <div class="set-grid-2">
+                <label class="f">
+                  <span class="f-head">Speech-to-Text provider</span>
+                  <select id="sttProvider">
+                    <option value="groq">Groq (whisper-large-v3-turbo)</option>
+                    <option value="open_ai">OpenAI (gpt-4o-mini-transcribe / whisper-1)</option>
+                    <option value="gemini">Google Gemini (audio multimodal)</option>
+                    <option value="openrouter">OpenRouter (audio-capable model)</option>
+                    <option value="offline">Built-in Offline Whisper (100% private, no API key)</option>
+                    <option value="local">Local Whisper CLI (external binary)</option>
+                  </select>
+                </label>
+                <label class="f">
+                  <span class="f-head">AI Cleanup &amp; Command Mode</span>
+                  <select id="llmProvider">
+                    <option value="groq">Groq (fast Llama cleanup)</option>
+                    <option value="open_ai">OpenAI (gpt-4o-mini)</option>
+                    <option value="gemini">Google Gemini (flash-lite)</option>
+                    <option value="openrouter">OpenRouter (any model slug)</option>
+                    <option value="local_llm">Local LLM (Ollama / LM Studio — 100% offline)</option>
+                    <option value="none">Off (rule-based cleanup only)</option>
+                  </select>
+                </label>
+              </div>
+              <div class="small mute">Showing configuration for your selected providers below. API keys stay encrypted in Windows Credential Manager.</div>
+            </div>
+
+            <div class="set-card" data-engine-panel="groq">
+              <div class="set-card-head">
+                <h3>Groq</h3>
+              </div>
+              <div class="key-row">
+                <strong>API Key</strong>
+                <input id="keyGroqInput" type="password" autocomplete="off" placeholder="gsk_…" />
+                <span class="badge" id="keyGroqBadge">Not set</span>
+                <div style="display:flex;gap:6px">
+                  <button id="saveGroqKey" class="primary" type="button">Save</button>
+                  <button id="testGroqKey" type="button">Test</button>
+                  <button id="clearGroqKey" type="button">Clear</button>
+                </div>
+              </div>
+              <details class="set-disclosure">
+                <summary>Customize Groq models</summary>
+                <div class="set-grid-2" style="margin-top:10px">
+                  <label class="f">
+                    <span class="f-head">Standard cleanup model</span>
+                    <input id="groqLlmModel" placeholder="llama-3.1-8b-instant" />
+                  </label>
+                  <label class="f">
+                    <span class="f-head">Command Mode model</span>
+                    <input id="groqCmdModel" placeholder="llama-3.3-70b-versatile" />
+                  </label>
+                </div>
+              </details>
+            </div>
+
+            <div class="set-card" data-engine-panel="open_ai">
+              <div class="set-card-head">
+                <h3>OpenAI</h3>
+              </div>
+              <div class="key-row">
+                <strong>API Key</strong>
+                <input id="keyOpenaiInput" type="password" autocomplete="off" placeholder="sk-…" />
+                <span class="badge" id="keyOpenaiBadge">Not set</span>
+                <div style="display:flex;gap:6px">
+                  <button id="saveOpenaiKey" class="primary" type="button">Save</button>
+                  <button id="testOpenaiKey" type="button">Test</button>
+                  <button id="clearOpenaiKey" type="button">Clear</button>
+                </div>
+              </div>
+              <details class="set-disclosure">
+                <summary>Customize OpenAI models</summary>
+                <div class="set-grid-2" style="margin-top:10px">
+                  <label class="f">
+                    <span class="f-head">Transcription model</span>
+                    <input id="openaiSttModel" placeholder="gpt-4o-mini-transcribe" />
+                  </label>
+                  <label class="f">
+                    <span class="f-head">Cleanup model</span>
+                    <input id="openaiLlmModel" placeholder="gpt-4o-mini" />
+                  </label>
+                </div>
+              </details>
+            </div>
+
+            <div class="set-card" data-engine-panel="gemini">
+              <div class="set-card-head">
+                <h3>Google Gemini</h3>
+              </div>
+              <div class="key-row">
+                <strong>API Key</strong>
+                <input id="keyGeminiInput" type="password" autocomplete="off" placeholder="AIza…" />
+                <span class="badge" id="keyGeminiBadge">Not set</span>
+                <div style="display:flex;gap:6px">
+                  <button id="saveGeminiKey" class="primary" type="button">Save</button>
+                  <button id="testGeminiKey" type="button">Test</button>
+                  <button id="clearGeminiKey" type="button">Clear</button>
+                </div>
+              </div>
+              <details class="set-disclosure">
+                <summary>Customize Gemini models</summary>
+                <div class="set-grid-2" style="margin-top:10px">
+                  <label class="f">
+                    <span class="f-head">Audio STT model</span>
+                    <input id="geminiSttModel" placeholder="gemini-2.5-flash" />
+                  </label>
+                  <label class="f">
+                    <span class="f-head">Cleanup model</span>
+                    <input id="geminiLlmModel" placeholder="gemini-2.5-flash-lite" />
+                  </label>
+                </div>
+              </details>
+            </div>
+
+            <div class="set-card" data-engine-panel="openrouter">
+              <div class="set-card-head">
+                <h3>OpenRouter</h3>
+              </div>
+              <div class="key-row">
+                <strong>API Key</strong>
+                <input id="keyOpenrouterInput" type="password" autocomplete="off" placeholder="sk-or-v1-…" />
+                <span class="badge" id="keyOpenrouterBadge">Not set</span>
+                <div style="display:flex;gap:6px">
+                  <button id="saveOpenrouterKey" class="primary" type="button">Save</button>
+                  <button id="testOpenrouterKey" type="button">Test</button>
+                  <button id="clearOpenrouterKey" type="button">Clear</button>
+                </div>
+              </div>
+              <details class="set-disclosure">
+                <summary>Customize OpenRouter model slugs <span class="help-tip" tabindex="0" data-tip="STT requires an audio-capable model (e.g. google/gemini-2.5-flash). Cleanup & Command Mode work with any chat model." aria-label="OpenRouter model requirements">?</span></summary>
+                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-top:10px">
+                  <label class="f">
+                    <span class="f-head">STT model</span>
+                    <input id="openrouterSttModel" placeholder="google/gemini-2.5-flash" />
+                  </label>
+                  <label class="f">
+                    <span class="f-head">Cleanup model</span>
+                    <input id="openrouterLlmModel" placeholder="google/gemini-2.5-flash-lite" />
+                  </label>
+                  <label class="f">
+                    <span class="f-head">Command Mode model</span>
+                    <input id="openrouterCmdModel" placeholder="anthropic/claude-sonnet-4" />
+                  </label>
+                </div>
+              </details>
+            </div>
+
+            <div class="set-card" data-engine-panel="local_llm">
+              <div class="set-card-head">
+                <h3>Local LLM (Ollama / LM Studio / llama.cpp)</h3>
+              </div>
+              <label class="f">
+                <span class="f-head">Endpoint &amp; model <span class="help-tip" tabindex="0" data-tip="Runs 100% locally via an OpenAI-compatible HTTP API, e.g. http://localhost:11434/v1." aria-label="Local LLM info">?</span></span>
+                <div style="display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr) auto;gap:8px;align-items:center">
+                  <input id="localLlmBaseUrl" placeholder="http://localhost:11434/v1" />
+                  <input id="localLlmModel" list="localLlmModelList" placeholder="llama3.2:3b" />
+                  <button id="testLocalLlmBtn" type="button">Test &amp; Fetch Models</button>
+                </div>
+                <datalist id="localLlmModelList"></datalist>
+                <div class="small mute" id="localLlmStatus" style="margin-top:4px"></div>
+              </label>
+            </div>
+
+            <div class="set-card" data-engine-panel="offline">
+              <div class="set-card-head">
+                <h3>Built-in Offline Whisper Models</h3>
                 <span class="badge" id="offlineGpuBadge">CPU</span>
               </div>
-              <p class="mute small" style="margin:4px 0 10px">Models run 100% locally inside Oto with zero internet or API keys. Select “Built-in Offline Whisper” above to use your chosen model.</p>
+              <p class="mute small" style="margin:0">Runs 100% locally inside Oto with zero internet or API keys.</p>
               <div class="model-grid" id="offlineModelsList"></div>
             </div>
 
-            <h2>Encrypted API Keys (Windows Credential Manager)</h2>
-            <p class="mute small" style="grid-column:1/-1;margin:4px 0 0">API keys are encrypted by your OS credential vault and are never written to JSON config or backup files.</p>
-
-            <div class="key-row">
-              <strong>Groq</strong>
-              <input id="keyGroqInput" type="password" autocomplete="off" placeholder="gsk_…" />
-              <span class="badge" id="keyGroqBadge">Not set</span>
-              <div style="display:flex;gap:6px">
-                <button id="saveGroqKey" class="primary" type="button">Save</button>
-                <button id="testGroqKey" type="button">Test</button>
-                <button id="clearGroqKey" type="button">Clear</button>
+            <div class="set-card" data-engine-panel="local">
+              <div class="set-card-head">
+                <h3>Local Whisper CLI</h3>
               </div>
-            </div>
-            <div class="key-row">
-              <strong>OpenAI</strong>
-              <input id="keyOpenaiInput" type="password" autocomplete="off" placeholder="sk-…" />
-              <span class="badge" id="keyOpenaiBadge">Not set</span>
-              <div style="display:flex;gap:6px">
-                <button id="saveOpenaiKey" class="primary" type="button">Save</button>
-                <button id="testOpenaiKey" type="button">Test</button>
-                <button id="clearOpenaiKey" type="button">Clear</button>
-              </div>
-            </div>
-            <div class="key-row">
-              <strong>Gemini</strong>
-              <input id="keyGeminiInput" type="password" autocomplete="off" placeholder="AIza…" />
-              <span class="badge" id="keyGeminiBadge">Not set</span>
-              <div style="display:flex;gap:6px">
-                <button id="saveGeminiKey" class="primary" type="button">Save</button>
-                <button id="testGeminiKey" type="button">Test</button>
-                <button id="clearGeminiKey" type="button">Clear</button>
-              </div>
-            </div>
-            <div class="key-row">
-              <strong>OpenRouter</strong>
-              <input id="keyOpenrouterInput" type="password" autocomplete="off" placeholder="sk-or-v1-…" />
-              <span class="badge" id="keyOpenrouterBadge">Not set</span>
-              <div style="display:flex;gap:6px">
-                <button id="saveOpenrouterKey" class="primary" type="button">Save</button>
-                <button id="testOpenrouterKey" type="button">Test</button>
-                <button id="clearOpenrouterKey" type="button">Clear</button>
-              </div>
-            </div>
-            <div id="keyFeedback" class="small mute" style="grid-column:1/-1;margin-top:8px;min-height:18px"></div>
-
-            <h2>Controls &amp; Behavior</h2>
-            <label class="f">
-              Talk key shortcut
-              <small>Click below, press a single key (e.g. F9) or combo (e.g. Ctrl + Alt). Escape cancels.</small>
-              <button type="button" id="keyCaptureBtn" style="text-align:left">Left Ctrl + Left Alt</button>
-            </label>
-            <label class="f">
-              Quick-Style cycle shortcut
-              <small>Cycle writing styles from anywhere and flash the active mode in the floating pill.</small>
-              <div style="display:flex;gap:8px">
-                <button type="button" id="styleKeyCaptureBtn" style="flex:1;text-align:left">Left Alt + Left Shift + O</button>
-                <button type="button" id="clearStyleKeyBtn" class="ghost">Disable</button>
-              </div>
-            </label>
-            <label class="f">
-              Microphone
-              <small>Choose input device; click Refresh mics if you plugged one in.</small>
-              <select id="micSel"><option value="">System default</option></select>
-            </label>
-
-            <div style="grid-column:1/-1;display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:4px 20px">
-              <label class="tog"><input type="checkbox" id="chkHandsFree" />Hands-free double-tap lock</label>
-              <label class="tog"><input type="checkbox" id="chkAutoPaste" />Paste into active app automatically</label>
-              <label class="tog"><input type="checkbox" id="chkRestoreClip" />Save &amp; restore clipboard after paste</label>
-              <label class="tog"><input type="checkbox" id="chkTrimSilence" />Auto-trim silence before upload (VAD)</label>
-              <label class="tog"><input type="checkbox" id="chkSoundCues" />Subtle start/stop sound cues</label>
-              <label class="tog"><input type="checkbox" id="chkAutoApp" />Per-app auto-styles</label>
-              <label class="tog"><input type="checkbox" id="chkAutostart" />Launch at Windows startup (minimized to tray)</label>
+              <label class="f">
+                <span class="f-head">Executable &amp; arguments <span class="help-tip" tabindex="0" data-tip="Direct spawn with no shell. {file} is replaced with the temporary 16 kHz WAV path." aria-label="Local Whisper CLI info">?</span></span>
+                <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:8px">
+                  <input id="localExe" placeholder="whisper-cli" />
+                  <input id="localArgs" placeholder="-m C:\models\ggml-base.en.bin -f {file} -nt -np" />
+                </div>
+              </label>
             </div>
 
-            <h2>Updates &amp; Diagnostics</h2>
-            <label class="f" style="grid-column:1/-1">
-              GitHub Releases repository (optional)
-              <small>Check for new releases from a public GitHub repo (<code>owner/repo</code>). Current build: <span id="appVersionLbl">v1.0.1</span></small>
-              <div style="display:flex;gap:8px;flex-wrap:wrap">
-                <input id="updateRepoInput" placeholder="owner/oto" style="flex:1 1 260px" />
-                <button id="checkUpdatesBtn" type="button">Check for updates</button>
-              </div>
-              <div class="small mute" id="updateStatusLbl" style="margin-top:6px"></div>
-            </label>
+            <div id="keyFeedback" class="small mute" style="min-height:18px"></div>
+          </div>
 
-            <h2>Backup &amp; Diagnostics</h2>
-            <div class="btnrow">
-              <button id="refreshMicsBtn" type="button">Refresh microphones</button>
-              <button id="testPasteBtn" type="button">Test paste in 3s</button>
-              <button id="exportBackupBtn" type="button">Export backup (no secrets)</button>
-              <button id="importBackupBtn" type="button">Import backup</button>
+          <div class="set-panel" id="st-audio" role="tabpanel">
+            <div class="set-card">
+              <div class="set-card-head">
+                <h3>Audio Processing &amp; Media</h3>
+              </div>
+              <div class="tog-grid">
+                <label class="tog"><input type="checkbox" id="chkTrimSilence" />Auto-trim silence before upload (VAD)</label>
+                <label class="tog"><input type="checkbox" id="chkNoiseGate" />Soft noise gate (reduce fan/room hum)</label>
+                <label class="tog"><input type="checkbox" id="chkAutoGain" />Auto-gain normalization (boost quiet mic)</label>
+                <label class="tog"><input type="checkbox" id="chkAutoPauseMedia" />Auto-pause playing media while dictating</label>
+              </div>
+              <label class="f" style="max-width:420px;margin-top:4px">
+                <span class="f-head">VAD silence threshold (<span id="vadThresholdLbl">0.012</span>) <span class="help-tip" tabindex="0" data-tip="Lower keeps quieter speech; higher skips background room noise." aria-label="VAD silence threshold info">?</span></span>
+                <input type="range" id="vadThresholdRange" min="0.004" max="0.040" step="0.002" value="0.012" style="padding:0" />
+              </label>
             </div>
-            <div style="grid-column:1/-1;margin-top:10px" class="small mute" id="hookStatusLbl"></div>
-            <pre class="logs" id="logsBox" style="margin-top:10px">No diagnostic events yet.</pre>
+
+            <div class="set-card">
+              <div class="set-card-head">
+                <h3>Context-Aware AI Cleanup</h3>
+                <span class="badge">Optional</span>
+              </div>
+              <p class="mute small" style="margin:0">Off by default for privacy. When enabled, Oto shares lightweight context to spell names and jargon accurately (API keys and tokens are automatically filtered out).</p>
+              <div class="tog-grid">
+                <label class="tog"><input type="checkbox" id="chkContextAware" />Active window title &amp; app context</label>
+                <label class="tog"><input type="checkbox" id="chkClipboardContext" />Include clipboard text as reference</label>
+              </div>
+            </div>
+          </div>
+
+          <div class="set-panel" id="st-system" role="tabpanel">
+            <div class="set-card">
+              <div class="set-card-head">
+                <h3>Updates</h3>
+                <span class="badge" id="appVersionLbl">v1.0.1</span>
+              </div>
+              <label class="f">
+                <span class="f-head">GitHub Releases repository <span class="help-tip" tabindex="0" data-tip="Check for new releases from a public GitHub repo (owner/repo) and verify SHA-256 checksums before installing." aria-label="GitHub Releases info">?</span></span>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                  <input id="updateRepoInput" placeholder="owner/oto" style="flex:1 1 260px" />
+                  <button id="checkUpdatesBtn" type="button">Check for updates</button>
+                </div>
+                <div class="small mute" id="updateStatusLbl" style="margin-top:6px"></div>
+                <div id="updateActionRow" style="display:none;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap"></div>
+              </label>
+            </div>
+
+            <div class="set-card">
+              <div class="set-card-head">
+                <h3>Backup &amp; Tools</h3>
+              </div>
+              <div class="small mute" id="dataDirLbl"></div>
+              <div class="btnrow" style="margin-top:0">
+                <button id="testPasteBtn" type="button">Test paste in 3s</button>
+                <button id="exportBackupBtn" type="button">Export backup (no secrets)</button>
+                <button id="importBackupBtn" type="button">Import backup</button>
+              </div>
+            </div>
+
+            <div class="set-card">
+              <div class="set-card-head">
+                <h3>Diagnostics</h3>
+              </div>
+              <div class="small mute" id="hookStatusLbl"></div>
+              <details class="set-disclosure" open>
+                <summary>Recent diagnostic events</summary>
+                <pre class="logs" id="logsBox" style="margin-top:10px">No diagnostic events yet.</pre>
+              </details>
+            </div>
           </div>
         </section>
       </main>
