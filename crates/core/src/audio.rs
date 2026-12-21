@@ -108,6 +108,19 @@ pub fn apply_soft_noise_gate(mono: &mut [f32], sample_rate: u32, threshold_rms: 
     }
 }
 
+#[inline]
+fn soft_limit(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let abs = x.abs();
+    if abs > 0.88 {
+        x.signum() * (0.88 + (abs - 0.88) / (1.0 + (abs - 0.88) * 4.0)).min(0.99)
+    } else {
+        x
+    }
+}
+
 /// Normalize speech RMS toward ~0.14 with a soft peak limiter to avoid harsh clipping.
 pub fn apply_auto_gain(mono: &mut [f32]) {
     if mono.is_empty() {
@@ -135,14 +148,7 @@ pub fn apply_auto_gain(mono: &mut [f32]) {
             *s = 0.0;
             continue;
         }
-        let boosted = *s * gain;
-        let abs = boosted.abs();
-        *s = if abs > 0.88 {
-            boosted.signum() * (0.88 + (abs - 0.88) / (1.0 + (abs - 0.88) * 4.0))
-                .min(0.99)
-        } else {
-            boosted
-        };
+        *s = soft_limit(*s * gain);
     }
 }
 
@@ -289,8 +295,7 @@ pub fn mix_mono_streams_to_wav_16k(
     for i in 0..total_len {
         let m = mic_16k.get(i).copied().unwrap_or(0.0) * 0.85;
         let s = sys_16k.get(i).copied().unwrap_or(0.0) * 0.75;
-        let sum = (m + s).clamp(-0.99, 0.99);
-        mixed.push(sum);
+        mixed.push(soft_limit(m + s));
     }
     encode_mono_16k_wav(&mixed, opts)
 }

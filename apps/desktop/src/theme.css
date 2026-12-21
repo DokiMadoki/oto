@@ -1825,6 +1825,23 @@ main.notes-active {
   border-color: color-mix(in srgb, var(--accent) 28%, transparent);
 }
 
+.note-badge.arch {
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 32%, transparent);
+}
+
+.entry-btn.arch-btn.archived {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--line));
+  background: color-mix(in srgb, var(--ok) 12%, transparent);
+}
+
+.notes-audio-badge {
+  font-size: 11px;
+  padding: 2px 8px;
+}
+
 .note-item-meta,
 .note-item-foot {
   font-size: 11.5px;

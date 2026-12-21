@@ -141,6 +141,8 @@ mod tests {
             app_name: Some("notepad.exe".to_string()),
             stt_provider: SttProviderKind::Groq,
             pinned: false,
+            audio_file: None,
+            archived: false,
         }
     }
 

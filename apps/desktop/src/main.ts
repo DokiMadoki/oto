@@ -97,6 +97,8 @@ interface HistoryEntry {
   app_name: string | null;
   stt_provider: SttProvider;
   pinned?: boolean;
+  audio_file?: string | null;
+  archived?: boolean;
 }
 
 interface UsageRecord {
@@ -166,6 +168,7 @@ interface BootstrapState {
   autostartEnabled: boolean;
   offlineModels: OfflineModelStatus[];
   offlineGpuEnabled: boolean;
+  audioRetentionDays: number;
   appVersion: string;
 }
 
@@ -263,7 +266,7 @@ let pinnedOnlyFilter = false;
 let pillDragActive = false;
 let showAllEnginePanels = false;
 let selectedNoteId: string | null = null;
-let notesFilter: 'all' | 'meetings' | 'notes' | 'pinned' = 'all';
+let notesFilter: 'all' | 'meetings' | 'notes' | 'pinned' | 'archived' = 'all';
 let noteReaderTab: 'notes' | 'transcript' = 'notes';
 const expandedDiffIds = new Set<string>();
 const expandedEntryIds = new Set<string>();
@@ -701,6 +704,20 @@ function entryHtml(h: HistoryEntry, customStyles: CustomStylePreset[], allowDiff
   </div>`;
 }
 
+function formatAudioRetention(h: HistoryEntry, retentionDays: number): { label: string; archived: boolean } | null {
+  if (!h.audio_file) {
+    return isMeetingRecordingEntry(h) ? { label: 'Audio deleted', archived: false } : null;
+  }
+  if (h.archived) {
+    return { label: 'Audio archived', archived: true };
+  }
+  const days = Math.max(1, retentionDays || 15);
+  const remainingMs = days * 86_400_000 - (Date.now() - h.timestamp_ms);
+  const daysLeft = Math.max(0, Math.ceil(remainingMs / 86_400_000));
+  const label = daysLeft === 0 ? 'Audio expires today' : `Audio deletes in ${daysLeft}d`;
+  return { label, archived: false };
+}
+
 function renderNotesWorkspace(bs: BootstrapState, notes: HistoryEntry[]): void {
   const q = $<HTMLInputElement>('#notesSearch').value.trim().toLowerCase();
   const filtered = notes
@@ -708,6 +725,7 @@ function renderNotesWorkspace(bs: BootstrapState, notes: HistoryEntry[]): void {
       if (notesFilter === 'meetings' && !isMeetingRecordingEntry(h)) return false;
       if (notesFilter === 'notes' && isMeetingRecordingEntry(h)) return false;
       if (notesFilter === 'pinned' && !h.pinned) return false;
+      if (notesFilter === 'archived' && !h.archived) return false;
       if (!q) return true;
       return (
         h.output.toLowerCase().includes(q) ||
@@ -725,9 +743,10 @@ function renderNotesWorkspace(bs: BootstrapState, notes: HistoryEntry[]): void {
           const title = deriveNoteTitle(h);
           const preview = h.output.replace(/^#{1,6}\s+/gm, '').replace(/\s+/g, ' ').trim();
           const active = h.id === selectedNoteId;
-          return `<button type="button" class="note-item${active ? ' on' : ''}${h.pinned ? ' is-pinned' : ''}" data-select-note-id="${esc(h.id)}">
+          const archBadge = h.archived ? '<span class="note-badge arch">Archived</span>' : '';
+          return `<button type="button" class="note-item${active ? ' on' : ''}${h.pinned ? ' is-pinned' : ''}${h.archived ? ' is-archived' : ''}" data-select-note-id="${esc(h.id)}">
             <div class="note-item-top">
-              <span class="note-badge${isMtg ? ' mtg' : ''}">${badge}</span>
+              <span style="display:flex;gap:4px;align-items:center"><span class="note-badge${isMtg ? ' mtg' : ''}">${badge}</span>${archBadge}</span>
               <span class="note-item-meta">${esc(formatDurationCompact(h.duration_secs))}</span>
             </div>
             <div class="note-item-title">${h.pinned ? '★ ' : ''}${esc(title)}</div>
@@ -756,15 +775,22 @@ function renderNotesWorkspace(bs: BootstrapState, notes: HistoryEntry[]): void {
   const isMtg = isMeetingRecordingEntry(selected);
   const title = deriveNoteTitle(selected);
   const hasLlm = bs.persisted.config.llm_provider !== 'none';
+  const hasRaw = Boolean(selected.raw?.trim());
+  const hasAudio = Boolean(selected.audio_file);
+  const audioInfo = formatAudioRetention(selected, bs.audioRetentionDays);
+  const audioBadgeHtml = audioInfo
+    ? `<span class="badge notes-audio-badge${audioInfo.archived ? ' ok' : ''}">${esc(audioInfo.label)}</span>`
+    : '';
   const bodyHtml =
     noteReaderTab === 'transcript'
-      ? `<div class="notes-transcript">${esc(selected.raw)}</div>`
+      ? `<div class="notes-transcript">${hasRaw ? esc(selected.raw) : '<span class="mute">No transcript available yet.</span>'}</div>`
       : `<div class="notes-md">${renderMarkdownSafe(selected.output)}</div>`;
 
   reader.innerHTML = `<div class="notes-reader-head">
       <div class="notes-reader-titleblock">
         <div class="notes-reader-badges">
           <span class="entry-tag">${isMtg ? 'Meeting Notes' : esc(selected.custom_style_name?.trim() || 'Notes')}</span>
+          ${audioBadgeHtml}
           <span class="meta">${esc(formatWhen(selected.timestamp_ms))} · ${formatDurationCompact(selected.duration_secs)} · ${selected.words} / ${selected.raw_words} words</span>
         </div>
         <h2>${esc(title)}</h2>
@@ -774,7 +800,10 @@ function renderNotesWorkspace(bs: BootstrapState, notes: HistoryEntry[]): void {
           <button type="button" data-note-tab="notes" aria-selected="${noteReaderTab === 'notes'}">Notes</button>
           <button type="button" data-note-tab="transcript" aria-selected="${noteReaderTab === 'transcript'}">Transcript</button>
         </div>
-        <button type="button" class="entry-btn ghost" data-resummarize-id="${esc(selected.id)}" ${hasLlm ? '' : 'disabled'} title="${hasLlm ? 'Regenerate structured Markdown notes from raw transcript' : 'Enable an LLM provider in Settings first'}">Re-summarize</button>
+        <button type="button" class="entry-btn ghost arch-btn${selected.archived ? ' archived' : ''}" data-archive-id="${esc(selected.id)}" title="${selected.archived ? 'Unarchive (re-enable 15-day audio auto-delete)' : 'Archive (keep audio file past 15 days)'}">${selected.archived ? 'Unarchive' : 'Archive'}</button>
+        ${hasAudio ? `<button type="button" class="entry-btn ghost" data-retranscribe-id="${esc(selected.id)}" title="Re-run transcription on saved meeting audio">Re-transcribe</button>` : ''}
+        ${hasAudio ? `<button type="button" class="entry-btn ghost" data-save-audio-id="${esc(selected.id)}" title="Save a copy of the recorded .wav audio file">Save Audio…</button>` : ''}
+        <button type="button" class="entry-btn ghost" data-resummarize-id="${esc(selected.id)}" ${hasLlm && hasRaw ? '' : 'disabled'} title="${!hasRaw ? 'No transcript available to summarize' : hasLlm ? 'Regenerate structured Markdown notes from raw transcript' : 'Enable an LLM provider in Settings first'}">Re-summarize</button>
         <button type="button" class="entry-btn" data-copy-note-id="${esc(selected.id)}">Copy</button>
         <button type="button" class="entry-btn ghost" data-export-sub-id="${esc(selected.id)}" title="Export as Markdown, Text, SRT, or VTT">Export…</button>
         <button type="button" class="entry-btn icon-act pin-btn ${selected.pinned ? 'pinned' : ''}" data-pin-id="${esc(selected.id)}" title="${selected.pinned ? 'Unpin' : 'Pin'}">${selected.pinned ? '★' : '☆'}</button>
@@ -1202,7 +1231,7 @@ function wireEvents(): void {
 
   $('#notesFilters').addEventListener('click', (e) => {
     const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-notes-filter]');
-    const nextFilter = btn?.dataset.notesFilter as 'all' | 'meetings' | 'notes' | 'pinned' | undefined;
+    const nextFilter = btn?.dataset.notesFilter as 'all' | 'meetings' | 'notes' | 'pinned' | 'archived' | undefined;
     if (!nextFilter) return;
     notesFilter = nextFilter;
     document.querySelectorAll('#notesFilters [data-notes-filter]').forEach((b) => {
@@ -1307,6 +1336,63 @@ function wireEvents(): void {
       return;
     }
 
+    const archiveBtn = target.closest<HTMLButtonElement>('[data-archive-id]');
+    if (archiveBtn?.dataset.archiveId) {
+      const id = archiveBtn.dataset.archiveId;
+      try {
+        const bs = await invoke<BootstrapState>('toggle_archive_history_item', { id });
+        renderAll(bs);
+      } catch (err) {
+        $('#dropAudioStatus').style.color = 'var(--danger)';
+        $('#dropAudioStatus').textContent = String(err);
+      }
+      return;
+    }
+
+    const saveAudioBtn = target.closest<HTMLButtonElement>('[data-save-audio-id]');
+    if (saveAudioBtn?.dataset.saveAudioId) {
+      const id = saveAudioBtn.dataset.saveAudioId;
+      const targetPath = await save({
+        defaultPath: 'oto-meeting.wav',
+        filters: [{ name: 'WAV Audio (.wav)', extensions: ['wav'] }],
+      });
+      if (targetPath) {
+        try {
+          await invoke('save_meeting_audio', { id, path: targetPath });
+          $('#dropAudioStatus').style.color = 'var(--ok)';
+          $('#dropAudioStatus').textContent = 'Saved meeting audio copy.';
+        } catch (err) {
+          $('#dropAudioStatus').style.color = 'var(--danger)';
+          $('#dropAudioStatus').textContent = String(err);
+        }
+      }
+      return;
+    }
+
+    const retranscribeBtn = target.closest<HTMLButtonElement>('[data-retranscribe-id]');
+    if (retranscribeBtn?.dataset.retranscribeId) {
+      const id = retranscribeBtn.dataset.retranscribeId;
+      retranscribeBtn.disabled = true;
+      retranscribeBtn.textContent = 'Transcribing…';
+      $('#dropAudioStatus').style.color = 'var(--muted)';
+      $('#dropAudioStatus').textContent = 'Re-transcribing saved meeting audio…';
+      try {
+        const bs = await invoke<BootstrapState>('retranscribe_meeting_item', { id });
+        selectedNoteId = id;
+        noteReaderTab = 'notes';
+        renderAll(bs);
+        $('#dropAudioStatus').style.color = 'var(--ok)';
+        $('#dropAudioStatus').textContent = 'Meeting re-transcribed successfully.';
+      } catch (err) {
+        retranscribeBtn.disabled = false;
+        retranscribeBtn.textContent = 'Re-transcribe';
+        $('#dropAudioStatus').style.color = 'var(--danger)';
+        $('#dropAudioStatus').textContent = String(err);
+        $('#logsBox').textContent = `Meeting re-transcribe error: ${String(err)}\n` + $('#logsBox').textContent;
+      }
+      return;
+    }
+
     const resummarizeBtn = target.closest<HTMLButtonElement>('[data-resummarize-id]');
     if (resummarizeBtn?.dataset.resummarizeId) {
       const id = resummarizeBtn.dataset.resummarizeId;
@@ -1320,6 +1406,8 @@ function wireEvents(): void {
       } catch (err) {
         resummarizeBtn.disabled = false;
         resummarizeBtn.textContent = 'Re-summarize';
+        $('#dropAudioStatus').style.color = 'var(--danger)';
+        $('#dropAudioStatus').textContent = String(err);
         $('#logsBox').textContent = `Meeting summarize error: ${String(err)}\n` + $('#logsBox').textContent;
       }
       return;
@@ -2137,13 +2225,24 @@ async function boot(): Promise<void> {
       }
       if (finishedMeeting) {
         lastWasMeeting = false;
-        const latestNote = state?.persisted.history.find(isNoteOrMeetingEntry);
+        const latestNote =
+          state?.persisted.history.find(isMeetingRecordingEntry) ??
+          state?.persisted.history.find(isNoteOrMeetingEntry);
         if (latestNote) selectedNoteId = latestNote.id;
         noteReaderTab = 'notes';
+        $('#dropAudioStatus').style.color = 'var(--ok)';
+        $('#dropAudioStatus').textContent = `Meeting notes saved. Audio auto-deletes in ${state?.audioRetentionDays ?? 15} days unless archived.`;
         switchView('notes');
       }
     } else if (p.message) {
       $('#liveTxt').textContent = p.message;
+      const isMeetingRelated = currentIsMeeting || lastWasMeeting || /meeting|loopback|system audio/i.test(p.message);
+      if (isMeetingRelated) {
+        const statusEl = $('#dropAudioStatus');
+        const isErr = p.phase === 'idle' && /failed|error|silence|too short|no speech/i.test(p.message);
+        statusEl.style.color = isErr ? 'var(--danger)' : 'var(--muted)';
+        statusEl.textContent = p.message;
+      }
       if (p.phase === 'idle') lastWasMeeting = false;
     } else if (p.phase === 'idle') {
       lastWasMeeting = false;

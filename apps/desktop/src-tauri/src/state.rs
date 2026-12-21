@@ -2,10 +2,14 @@ use crate::keyring_store::KeyringSecretStore;
 use chrono::Local;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use voice_flow_core::config::{PersistedState, StyleMode};
+use std::time::{Duration, SystemTime};
+use voice_flow_core::config::{
+    is_audio_expired, PersistedState, StyleMode, AUDIO_RETENTION_DAYS, AUDIO_RETENTION_MS,
+};
 use voice_flow_core::models::{list_model_statuses, OfflineModelStatus};
 use voice_flow_core::providers::offline::offline_gpu_enabled;
 use voice_flow_core::providers::AiClient;
@@ -55,12 +59,14 @@ pub struct BootstrapState {
     pub autostart_enabled: bool,
     pub offline_models: Vec<OfflineModelStatus>,
     pub offline_gpu_enabled: bool,
+    pub audio_retention_days: i64,
     pub app_version: String,
 }
 
 pub struct AppRuntime {
     pub data_path: PathBuf,
     pub models_dir: PathBuf,
+    pub recordings_dir: PathBuf,
     pub persisted: Mutex<PersistedState>,
     pub phase: Mutex<DictationPhase>,
     pub active_app_at_start: Mutex<Option<ActiveAppInfo>>,
@@ -91,9 +97,14 @@ impl AppRuntime {
             .as_ref()
             .map(|d| d.data_local_dir().join("models"))
             .unwrap_or_else(|| data_dir.join("models"));
+        let recordings_dir = dirs
+            .as_ref()
+            .map(|d| d.data_local_dir().join("recordings"))
+            .unwrap_or_else(|| data_dir.join("recordings"));
 
         let _ = fs::create_dir_all(&data_dir);
         let _ = fs::create_dir_all(&models_dir);
+        let _ = fs::create_dir_all(&recordings_dir);
         let data_path = data_dir.join("state.json");
 
         let persisted = fs::read_to_string(&data_path)
@@ -104,6 +115,7 @@ impl AppRuntime {
         Self {
             data_path,
             models_dir,
+            recordings_dir,
             persisted: Mutex::new(persisted),
             phase: Mutex::new(DictationPhase::Idle),
             active_app_at_start: Mutex::new(None),
@@ -135,6 +147,104 @@ impl AppRuntime {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         fs::write(&self.data_path, snapshot).map_err(|e| e.to_string())
+    }
+
+    /// Resolve a safe recording filename inside `recordings_dir`, blocking path traversal.
+    pub fn recording_path(&self, filename: &str) -> Option<PathBuf> {
+        let trimmed = filename.trim();
+        if trimmed.is_empty()
+            || trimmed.contains("..")
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || !trimmed.to_ascii_lowercase().ends_with(".wav")
+        {
+            return None;
+        }
+        Some(self.recordings_dir.join(trimmed))
+    }
+
+    /// Persist a meeting recording WAV inside `recordings_dir` and return its filename.
+    pub fn save_recording_audio(&self, entry_id: &str, wav_bytes: &[u8]) -> Result<String, String> {
+        let safe_id: String = entry_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if safe_id.is_empty() {
+            return Err("Invalid recording ID".to_string());
+        }
+        let filename = format!("{safe_id}.wav");
+        fs::create_dir_all(&self.recordings_dir).map_err(|e| e.to_string())?;
+        let path = self.recordings_dir.join(&filename);
+        fs::write(&path, wav_bytes).map_err(|e| format!("Failed to save recording audio: {e}"))?;
+        Ok(filename)
+    }
+
+    /// Remove a saved recording WAV file if it exists.
+    pub fn delete_recording_file(&self, filename: &str) {
+        if let Some(path) = self.recording_path(filename) {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// Delete unarchived meeting audio files older than `AUDIO_RETENTION_DAYS` (15 days),
+    /// keeping the text notes and transcript intact. Also sweeps stale orphaned `.wav` files.
+    pub fn cleanup_expired_audio(&self, now_ms: i64) -> usize {
+        let mut to_delete = Vec::new();
+        let mut referenced = HashSet::new();
+        let mut changed = false;
+
+        if let Ok(mut guard) = self.persisted.lock() {
+            for entry in guard.history.iter_mut() {
+                if is_audio_expired(entry, now_ms) {
+                    if let Some(file) = entry.audio_file.take() {
+                        to_delete.push(file);
+                        changed = true;
+                    }
+                } else if let Some(ref file) = entry.audio_file {
+                    referenced.insert(file.clone());
+                }
+            }
+        }
+
+        let mut deleted_count = 0usize;
+        for file in to_delete {
+            if let Some(path) = self.recording_path(&file) {
+                if path.exists() && fs::remove_file(&path).is_ok() {
+                    deleted_count += 1;
+                }
+            }
+        }
+
+        if let Ok(entries) = fs::read_dir(&self.recordings_dir) {
+            let max_age = Duration::from_millis(AUDIO_RETENTION_MS as u64);
+            let now_sys = SystemTime::now();
+            for item in entries.flatten() {
+                let path = item.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !name.to_ascii_lowercase().ends_with(".wav") || referenced.contains(name) {
+                    continue;
+                }
+                let is_stale = fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|mtime| now_sys.duration_since(mtime).ok())
+                    .map(|age| age >= max_age)
+                    .unwrap_or(false);
+                if is_stale && fs::remove_file(&path).is_ok() {
+                    deleted_count += 1;
+                }
+            }
+        }
+
+        if changed {
+            let _ = self.save_persisted();
+        }
+        deleted_count
     }
 
     pub fn push_log(&self, msg: impl AsRef<str>) -> String {
@@ -182,6 +292,7 @@ impl AppRuntime {
             autostart_enabled,
             offline_models,
             offline_gpu_enabled: offline_gpu_enabled(),
+            audio_retention_days: AUDIO_RETENTION_DAYS,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
         })
     }

@@ -29,7 +29,7 @@ impl Default for AiClient {
 impl AiClient {
     pub fn new() -> Self {
         let http = Client::builder()
-            .timeout(Duration::from_secs(60))
+            .timeout(Duration::from_secs(180))
             .build()
             .unwrap_or_else(|_| Client::new());
         Self { http }

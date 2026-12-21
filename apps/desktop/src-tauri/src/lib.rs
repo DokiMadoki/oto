@@ -14,8 +14,9 @@ use uuid::Uuid;
 use voice_flow_core::audio::AudioProcessingOptions;
 use voice_flow_core::config::{
     AppConfig, AppStyleRule, CustomStylePreset, DictEntry, HistoryEntry, LlmProviderKind, Snippet,
-    StyleMode, UsageRecord,
+    SttProviderKind, StyleMode, UsageRecord, AUDIO_RETENTION_DAYS,
 };
+use voice_flow_core::error::CoreError;
 use voice_flow_core::pipeline::{
     apply_dictionary, apply_snippets, basic_cleanup, build_cleanup_prompt_with_context,
     build_command_prompt, build_meeting_chunk_prompt, build_meeting_notes_prompt,
@@ -518,6 +519,79 @@ async fn complete_with_fallback(
     }
 }
 
+pub(crate) fn chunk_secs_for_provider(provider: SttProviderKind) -> usize {
+    match provider {
+        // Base64-in-JSON providers hit payload/latency limits faster than multipart uploads.
+        SttProviderKind::Gemini | SttProviderKind::OpenRouter => 180,
+        _ => 300,
+    }
+}
+
+fn is_retryable_stt_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::Network(_) => true,
+        CoreError::Provider { status, .. } => *status == 429 || *status >= 500,
+        _ => false,
+    }
+}
+
+pub(crate) async fn transcribe_wav_chunks_with_retry<F>(
+    ai: &AiClient,
+    config: &AppConfig,
+    secrets: &dyn SecretStore,
+    wav_bytes: &[u8],
+    prompt_hint: &str,
+    models_dir: Option<&std::path::Path>,
+    mut on_chunk: F,
+) -> Result<String, String>
+where
+    F: FnMut(usize, usize),
+{
+    let chunk_secs = chunk_secs_for_provider(config.stt_provider);
+    let chunks = voice_flow_core::audio::split_wav_16k_chunks(wav_bytes, chunk_secs)
+        .map_err(|e| format!("Audio split failed: {e}"))?;
+    let total = chunks.len();
+    let effective_hint = if total > 1 { "" } else { prompt_hint };
+    let mut parts = Vec::with_capacity(total);
+
+    for (i, chunk) in chunks.into_iter().enumerate() {
+        on_chunk(i + 1, total);
+        let mut last_err = None;
+        let mut text_opt = None;
+        for attempt in 0..2 {
+            match ai
+                .transcribe(config, secrets, &chunk, effective_hint, models_dir)
+                .await
+            {
+                Ok(t) => {
+                    text_opt = Some(t);
+                    break;
+                }
+                Err(e) => {
+                    let retry = attempt == 0 && is_retryable_stt_error(&e);
+                    last_err = Some(e);
+                    if retry {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        match text_opt {
+            Some(t) if !t.trim().is_empty() => parts.push(t.trim().to_string()),
+            Some(_) => {}
+            None => {
+                let err = last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "Unknown transcription error".to_string());
+                return Err(format!("chunk {}/{total}: {err}", i + 1));
+            }
+        }
+    }
+    Ok(parts.join(" "))
+}
+
 pub(crate) async fn summarize_meeting_transcript(
     ai: &AiClient,
     config: &AppConfig,
@@ -642,8 +716,13 @@ fn start_recording_internal(
     let level_cb = Arc::new(move |lvl: f32| {
         let _ = app_for_lvl.emit("audio-level", lvl);
     });
+    let app_for_err = app.clone();
+    let err_cb = Arc::new(move |msg: String| {
+        let rt: State<'_, AppRuntime> = app_for_err.state();
+        emit_log(&app_for_err, &rt, format!("Audio stream warning: {msg}"));
+    });
 
-    if let Err(e) = runtime.recorder.start(mic_name, is_meeting, level_cb) {
+    if let Err(e) = runtime.recorder.start(mic_name, is_meeting, level_cb, Some(err_cb)) {
         resume_media_if_paused(runtime);
         if let Ok(mut mtg) = runtime.recording_meeting.lock() {
             *mtg = false;
@@ -781,58 +860,28 @@ pub fn stop_and_process_flow(app: &AppHandle, runtime: &AppRuntime) {
         }
         Err(e) => {
             resume_media_if_paused(runtime);
-            if let Ok(mut phase) = runtime.phase.lock() {
-                *phase = DictationPhase::Idle;
-            }
-            set_pill_visible(app, false, false);
-            emit_log(app, runtime, format!("Audio stop error: {e}"));
+            finish_with_error(app, runtime, format!("Audio stop error: {e}"));
             return;
         }
     };
 
     if recorded.wav_bytes.len() <= 44 {
-        if let Ok(mut phase) = runtime.phase.lock() {
-            *phase = DictationPhase::Idle;
-        }
-        set_pill_visible(app, false, false);
-        emit_status(
-            app,
-            DictationStatusPayload {
-                phase: DictationPhase::Idle,
-                message: "Heard silence — skipped upload.".to_string(),
-                active_app: None,
-                effective_mode: None,
-                active_style_label: None,
-                rule_name: None,
-                locked: false,
-                is_meeting: false,
-                started_at_ms: None,
-                last_output: None,
-            },
-        );
+        let msg = if is_meeting {
+            "Meeting heard silence — check your microphone and output device.".to_string()
+        } else {
+            "Heard silence — skipped upload.".to_string()
+        };
+        finish_with_error(app, runtime, msg);
         return;
     }
 
     if recorded.duration_secs < 0.35 {
-        if let Ok(mut phase) = runtime.phase.lock() {
-            *phase = DictationPhase::Idle;
-        }
-        set_pill_visible(app, false, false);
-        emit_status(
-            app,
-            DictationStatusPayload {
-                phase: DictationPhase::Idle,
-                message: "Too short — hold the talk key a moment longer.".to_string(),
-                active_app: None,
-                effective_mode: None,
-                active_style_label: None,
-                rule_name: None,
-                locked: false,
-                is_meeting: false,
-                started_at_ms: None,
-                last_output: None,
-            },
-        );
+        let msg = if is_meeting {
+            "Meeting recording was too short (under 0.35s).".to_string()
+        } else {
+            "Too short — hold the talk key a moment longer.".to_string()
+        };
+        finish_with_error(app, runtime, msg);
         return;
     }
 
@@ -896,6 +945,29 @@ pub fn stop_and_process_flow(app: &AppHandle, runtime: &AppRuntime) {
     let app_handle = app.clone();
     tauri::async_runtime::spawn(async move {
         let rt: State<'_, AppRuntime> = app_handle.state();
+        let entry_id = Uuid::new_v4().to_string();
+        let saved_audio_file = if is_meeting {
+            match rt.save_recording_audio(&entry_id, &recorded.wav_bytes) {
+                Ok(filename) => {
+                    emit_log(
+                        &app_handle,
+                        &rt,
+                        format!(
+                            "Saved meeting audio ({:.1}s, auto-deletes in {AUDIO_RETENTION_DAYS} days unless archived)",
+                            recorded.duration_secs
+                        ),
+                    );
+                    Some(filename)
+                }
+                Err(e) => {
+                    emit_log(&app_handle, &rt, format!("Warning: could not save meeting audio: {e}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let ctx = active_app.clone().map(ActiveAppContext::from);
         let hint = if is_meeting {
             String::new()
@@ -904,47 +976,85 @@ pub fn stop_and_process_flow(app: &AppHandle, runtime: &AppRuntime) {
         };
 
         let raw = if is_meeting {
-            let chunks = match voice_flow_core::audio::split_wav_16k_chunks(&recorded.wav_bytes, 420) {
-                Ok(c) => c,
+            let app_for_prog = app_handle.clone();
+            match transcribe_wav_chunks_with_retry(
+                &rt.ai,
+                &config,
+                &rt.secrets,
+                &recorded.wav_bytes,
+                &hint,
+                Some(&rt.models_dir),
+                |idx, total| {
+                    if total > 1 {
+                        emit_status(
+                            &app_for_prog,
+                            DictationStatusPayload {
+                                phase: DictationPhase::Processing,
+                                message: format!("Transcribing meeting chunk {idx}/{total}…"),
+                                active_app: None,
+                                effective_mode: Some(StyleMode::Notes),
+                                active_style_label: Some("Meeting Notes".to_string()),
+                                rule_name: None,
+                                locked: false,
+                                is_meeting: true,
+                                started_at_ms: None,
+                                last_output: None,
+                            },
+                        );
+                    }
+                },
+            )
+            .await
+            {
+                Ok(t) => t,
                 Err(e) => {
-                    finish_with_error(&app_handle, &rt, format!("Meeting audio split failed: {e}"));
+                    let now_ms = Utc::now().timestamp_millis();
+                    let err_msg = format!("Meeting transcription failed ({e})");
+                    if let Some(audio_file) = saved_audio_file {
+                        let fallback_out = format!(
+                            "## Transcription Pending\n\nTranscription failed, but your audio recording was saved locally (auto-deletes in {AUDIO_RETENTION_DAYS} days unless archived). Click **Re-transcribe** to try again.\n\n- Error: `{e}`"
+                        );
+                        let words = fallback_out.split_whitespace().count();
+                        let mut removed_files = Vec::new();
+                        {
+                            let mut guard = rt.persisted.lock().unwrap();
+                            guard.history.insert(
+                                0,
+                                HistoryEntry {
+                                    id: entry_id,
+                                    timestamp_ms: now_ms,
+                                    raw: String::new(),
+                                    output: fallback_out,
+                                    words,
+                                    raw_words: 0,
+                                    duration_secs: recorded.duration_secs,
+                                    mode: StyleMode::Notes,
+                                    custom_style_name: Some("Meeting Notes".to_string()),
+                                    app_name: Some("Meeting Recording".to_string()),
+                                    stt_provider: config.stt_provider,
+                                    pinned: false,
+                                    audio_file: Some(audio_file),
+                                    archived: false,
+                                },
+                            );
+                            if guard.history.len() > 500 {
+                                for old in guard.history.drain(500..) {
+                                    if let Some(f) = old.audio_file {
+                                        removed_files.push(f);
+                                    }
+                                }
+                            }
+                        }
+                        for f in removed_files {
+                            rt.delete_recording_file(&f);
+                        }
+                        let _ = rt.save_persisted();
+                        emit_bootstrap(&app_handle, &rt);
+                    }
+                    finish_with_error(&app_handle, &rt, err_msg);
                     return;
                 }
-            };
-            let total = chunks.len();
-            let mut parts = Vec::with_capacity(total);
-            for (i, chunk) in chunks.into_iter().enumerate() {
-                if total > 1 {
-                    emit_status(
-                        &app_handle,
-                        DictationStatusPayload {
-                            phase: DictationPhase::Processing,
-                            message: format!("Transcribing meeting chunk {}/{}…", i + 1, total),
-                            active_app: None,
-                            effective_mode: Some(StyleMode::Notes),
-                            active_style_label: Some("Meeting Notes".to_string()),
-                            rule_name: None,
-                            locked: false,
-                            is_meeting: true,
-                            started_at_ms: None,
-                            last_output: None,
-                        },
-                    );
-                }
-                match rt
-                    .ai
-                    .transcribe(&config, &rt.secrets, &chunk, &hint, Some(&rt.models_dir))
-                    .await
-                {
-                    Ok(t) if !t.trim().is_empty() => parts.push(t.trim().to_string()),
-                    Ok(_) => {}
-                    Err(e) => {
-                        finish_with_error(&app_handle, &rt, format!("Meeting transcription failed: {e}"));
-                        return;
-                    }
-                }
             }
-            parts.join(" ")
         } else {
             match rt
                 .ai
@@ -966,10 +1076,47 @@ pub fn stop_and_process_flow(app: &AppHandle, runtime: &AppRuntime) {
         };
 
         if raw.trim().is_empty() {
+            if is_meeting {
+                if let Some(audio_file) = saved_audio_file {
+                    let now_ms = Utc::now().timestamp_millis();
+                    let fallback_out = format!(
+                        "## No Speech Detected\n\nNo spoken words were detected during transcription, but your audio recording was saved locally (auto-deletes in {AUDIO_RETENTION_DAYS} days unless archived). You can **Save Audio** to listen back or **Re-transcribe** with another engine."
+                    );
+                    let words = fallback_out.split_whitespace().count();
+                    {
+                        let mut guard = rt.persisted.lock().unwrap();
+                        guard.history.insert(
+                            0,
+                            HistoryEntry {
+                                id: entry_id,
+                                timestamp_ms: now_ms,
+                                raw: String::new(),
+                                output: fallback_out,
+                                words,
+                                raw_words: 0,
+                                duration_secs: recorded.duration_secs,
+                                mode: StyleMode::Notes,
+                                custom_style_name: Some("Meeting Notes".to_string()),
+                                app_name: Some("Meeting Recording".to_string()),
+                                stt_provider: config.stt_provider,
+                                pinned: false,
+                                audio_file: Some(audio_file),
+                                archived: false,
+                            },
+                        );
+                    }
+                    let _ = rt.save_persisted();
+                    emit_bootstrap(&app_handle, &rt);
+                }
+            }
             finish_with_error(
                 &app_handle,
                 &rt,
-                "Heard nothing. Check your microphone or speak clearly.".to_string(),
+                if is_meeting {
+                    "No speech detected in meeting — audio saved locally.".to_string()
+                } else {
+                    "Heard nothing. Check your microphone or speak clearly.".to_string()
+                },
             );
             return;
         }
@@ -1110,12 +1257,13 @@ pub fn stop_and_process_flow(app: &AppHandle, runtime: &AppRuntime) {
             None
         };
 
+        let mut removed_files = Vec::new();
         {
             let mut guard = rt.persisted.lock().unwrap();
             guard.history.insert(
                 0,
                 HistoryEntry {
-                    id: Uuid::new_v4().to_string(),
+                    id: entry_id,
                     timestamp_ms: now_ms,
                     raw,
                     output: final_text.clone(),
@@ -1127,9 +1275,17 @@ pub fn stop_and_process_flow(app: &AppHandle, runtime: &AppRuntime) {
                     app_name: app_label,
                     stt_provider: config.stt_provider,
                     pinned: false,
+                    audio_file: saved_audio_file,
+                    archived: false,
                 },
             );
-            guard.history.truncate(500);
+            if guard.history.len() > 500 {
+                for old in guard.history.drain(500..) {
+                    if let Some(f) = old.audio_file {
+                        removed_files.push(f);
+                    }
+                }
+            }
             guard.usage.push(UsageRecord {
                 timestamp_ms: now_ms,
                 duration_secs: recorded.duration_secs,
@@ -1138,7 +1294,11 @@ pub fn stop_and_process_flow(app: &AppHandle, runtime: &AppRuntime) {
             let cutoff = now_ms - 86_400_000;
             guard.usage.retain(|u| u.timestamp_ms >= cutoff);
         }
+        for f in removed_files {
+            rt.delete_recording_file(&f);
+        }
         let _ = rt.save_persisted();
+        let _ = rt.cleanup_expired_audio(now_ms);
 
         if !is_meeting && config.auto_paste {
             if let Err(e) = paste_text_preserving_clipboard(
@@ -1230,6 +1390,9 @@ pub fn run() {
             commands::save_custom_styles,
             commands::delete_history_item,
             commands::toggle_pin_history_item,
+            commands::toggle_archive_history_item,
+            commands::save_meeting_audio,
+            commands::retranscribe_meeting_item,
             commands::clear_history,
             commands::add_dictionary_entry,
             commands::set_api_key,
@@ -1374,6 +1537,14 @@ pub fn run() {
                 })
                 .build(handle)?;
 
+            let purged = rt.cleanup_expired_audio(Utc::now().timestamp_millis());
+            if purged > 0 {
+                emit_log(
+                    handle,
+                    &rt,
+                    format!("Auto-deleted {purged} unarchived meeting audio file(s) older than {AUDIO_RETENTION_DAYS} days"),
+                );
+            }
             restart_hotkey_listener(handle, &rt);
             Ok(())
         })

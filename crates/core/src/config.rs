@@ -274,6 +274,10 @@ impl Default for AppConfig {
     }
 }
 
+/// Default retention period for unarchived saved meeting audio files.
+pub const AUDIO_RETENTION_DAYS: i64 = 15;
+pub const AUDIO_RETENTION_MS: i64 = AUDIO_RETENTION_DAYS * 86_400_000;
+
 /// Completed dictation entry stored in local history.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistoryEntry {
@@ -291,6 +295,19 @@ pub struct HistoryEntry {
     pub stt_provider: SttProviderKind,
     #[serde(default)]
     pub pinned: bool,
+    /// Safe relative filename inside the local recordings folder (never a full path).
+    #[serde(default)]
+    pub audio_file: Option<String>,
+    /// When true, the saved audio file is exempted from 15-day auto-deletion.
+    #[serde(default)]
+    pub archived: bool,
+}
+
+/// Returns true when an entry's saved audio file is past the retention window and not archived.
+pub fn is_audio_expired(entry: &HistoryEntry, now_ms: i64) -> bool {
+    !entry.archived
+        && entry.audio_file.is_some()
+        && now_ms.saturating_sub(entry.timestamp_ms) >= AUDIO_RETENTION_MS
 }
 
 /// Audio usage entry for tracking provider quotas.
@@ -448,5 +465,39 @@ mod tests {
         assert!(!lower_bundle.contains("gemini_key"));
         assert!(!lower_bundle.contains("openrouter_key"));
         assert_eq!(bundle.schema_version, BackupBundle::CURRENT_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn audio_retention_expires_unarchived_only_after_15_days() {
+        let now_ms = 2_000_000_000_000i64;
+        let base = HistoryEntry {
+            id: "mtg-1".to_string(),
+            timestamp_ms: now_ms - AUDIO_RETENTION_MS + 1_000,
+            raw: "hello".to_string(),
+            output: "Hello.".to_string(),
+            words: 1,
+            raw_words: 1,
+            duration_secs: 2.0,
+            mode: StyleMode::Notes,
+            custom_style_name: Some("Meeting Notes".to_string()),
+            app_name: Some("Meeting Recording".to_string()),
+            stt_provider: SttProviderKind::Groq,
+            pinned: false,
+            audio_file: Some("mtg-1.wav".to_string()),
+            archived: false,
+        };
+        assert!(!is_audio_expired(&base, now_ms));
+
+        let mut old = base.clone();
+        old.timestamp_ms = now_ms - AUDIO_RETENTION_MS;
+        assert!(is_audio_expired(&old, now_ms));
+
+        let mut archived_old = old.clone();
+        archived_old.archived = true;
+        assert!(!is_audio_expired(&archived_old, now_ms));
+
+        let mut no_audio = old;
+        no_audio.audio_file = None;
+        assert!(!is_audio_expired(&no_audio, now_ms));
     }
 }

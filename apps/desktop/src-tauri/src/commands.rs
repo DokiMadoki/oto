@@ -16,7 +16,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 use uuid::Uuid;
-use voice_flow_core::audio::{decode_audio_file_to_wav_16k, split_wav_16k_chunks};
+use voice_flow_core::audio::decode_audio_file_to_wav_16k;
 use voice_flow_core::config::{
     AppConfig, AppStyleRule, BackupBundle, CustomStylePreset, DictEntry, HistoryEntry, Snippet,
     StyleMode, UsageRecord,
@@ -236,17 +236,94 @@ pub fn add_dictionary_entry(
 }
 
 #[tauri::command]
+pub fn toggle_archive_history_item(
+    app: AppHandle,
+    runtime: State<'_, AppRuntime>,
+    id: String,
+) -> Result<BootstrapState, String> {
+    let new_state = {
+        let mut guard = runtime
+            .persisted
+            .lock()
+            .map_err(|_| "state lock poisoned".to_string())?;
+        let entry = guard
+            .history
+            .iter_mut()
+            .find(|h| h.id == id)
+            .ok_or_else(|| "History entry not found".to_string())?;
+        entry.archived = !entry.archived;
+        entry.archived
+    };
+    runtime.save_persisted()?;
+    if !new_state {
+        let _ = runtime.cleanup_expired_audio(Utc::now().timestamp_millis());
+    }
+    emit_log(
+        &app,
+        &runtime,
+        if new_state {
+            "Archived recording (exempt from 15-day audio auto-delete)"
+        } else {
+            "Unarchived recording (15-day audio retention active)"
+        },
+    );
+    emit_bootstrap(&app, &runtime);
+    let autostart = app.autolaunch().is_enabled().unwrap_or(false);
+    runtime.bootstrap(autostart)
+}
+
+#[tauri::command]
+pub fn save_meeting_audio(
+    app: AppHandle,
+    runtime: State<'_, AppRuntime>,
+    id: String,
+    path: String,
+) -> Result<(), String> {
+    let filename = {
+        let guard = runtime
+            .persisted
+            .lock()
+            .map_err(|_| "state lock poisoned".to_string())?;
+        guard
+            .history
+            .iter()
+            .find(|h| h.id == id)
+            .and_then(|h| h.audio_file.clone())
+            .ok_or_else(|| "No saved audio file found for this recording.".to_string())?
+    };
+    let src = runtime
+        .recording_path(&filename)
+        .ok_or_else(|| "Invalid saved audio filename.".to_string())?;
+    if !src.exists() {
+        return Err("Saved audio file is no longer on disk.".to_string());
+    }
+    fs::copy(&src, &path).map_err(|e| format!("Failed to save audio copy: {e}"))?;
+    emit_log(&app, &runtime, format!("Saved meeting audio copy to {path}"));
+    Ok(())
+}
+
+#[tauri::command]
 pub fn delete_history_item(
     app: AppHandle,
     runtime: State<'_, AppRuntime>,
     id: String,
 ) -> Result<BootstrapState, String> {
-    {
+    let audio_files: Vec<String> = {
         let mut guard = runtime
             .persisted
             .lock()
             .map_err(|_| "state lock poisoned".to_string())?;
+        let removed: Vec<String> = guard
+            .history
+            .iter()
+            .filter(|h| h.id == id)
+            .filter_map(|h| h.audio_file.clone())
+            .collect();
         guard.history.retain(|h| h.id != id);
+        removed
+    };
+    for file in audio_files {
+        runtime.delete_recording_file(&file);
     }
     runtime.save_persisted()?;
     emit_bootstrap(&app, &runtime);
@@ -259,12 +336,21 @@ pub fn clear_history(
     app: AppHandle,
     runtime: State<'_, AppRuntime>,
 ) -> Result<BootstrapState, String> {
-    {
+    let audio_files: Vec<String> = {
         let mut guard = runtime
             .persisted
             .lock()
             .map_err(|_| "state lock poisoned".to_string())?;
+        let files: Vec<String> = guard
+            .history
+            .iter()
+            .filter_map(|h| h.audio_file.clone())
+            .collect();
         guard.history.clear();
+        files
+    };
+    for file in audio_files {
+        runtime.delete_recording_file(&file);
     }
     runtime.save_persisted()?;
     emit_bootstrap(&app, &runtime);
@@ -886,6 +972,111 @@ pub async fn resummarize_meeting_item(
     runtime.bootstrap(autostart)
 }
 
+#[tauri::command]
+pub async fn retranscribe_meeting_item(
+    app: AppHandle,
+    runtime: State<'_, AppRuntime>,
+    id: String,
+) -> Result<BootstrapState, String> {
+    let (filename, config, dict, snippets) = {
+        let guard = runtime
+            .persisted
+            .lock()
+            .map_err(|_| "state lock poisoned".to_string())?;
+        let entry = guard
+            .history
+            .iter()
+            .find(|h| h.id == id)
+            .ok_or_else(|| "History entry not found".to_string())?;
+        let file = entry
+            .audio_file
+            .clone()
+            .ok_or_else(|| "No saved audio file is available for this meeting.".to_string())?;
+        (
+            file,
+            guard.config.clone(),
+            guard.dictionary.clone(),
+            guard.snippets.clone(),
+        )
+    };
+
+    let audio_path = runtime
+        .recording_path(&filename)
+        .ok_or_else(|| "Invalid saved audio filename.".to_string())?;
+    let wav_bytes = fs::read(&audio_path)
+        .map_err(|e| format!("Could not read saved meeting audio: {e}"))?;
+
+    emit_log(&app, &runtime, "Re-transcribing saved meeting audio…");
+    let raw = crate::transcribe_wav_chunks_with_retry(
+        &runtime.ai,
+        &config,
+        &runtime.secrets,
+        &wav_bytes,
+        "",
+        Some(&runtime.models_dir),
+        |idx, total| {
+            if total > 1 {
+                emit_log(
+                    &app,
+                    &runtime,
+                    format!("Re-transcribing chunk {idx}/{total}…"),
+                );
+            }
+        },
+    )
+    .await
+    .map_err(|e| format!("Meeting re-transcription failed: {e}"))?;
+
+    if raw.trim().is_empty() {
+        return Err("No speech was detected in the saved meeting audio.".to_string());
+    }
+
+    let expanded = voice_flow_core::pipeline::apply_snippets(
+        &voice_flow_core::pipeline::apply_dictionary(&raw, &dict),
+        &snippets,
+    );
+    let final_notes = if config.llm_provider != voice_flow_core::config::LlmProviderKind::None {
+        match crate::summarize_meeting_transcript(
+            &runtime.ai,
+            &config,
+            &runtime.secrets,
+            &expanded,
+            &dict,
+        )
+        .await
+        {
+            Ok(notes) => voice_flow_core::pipeline::apply_dictionary(&notes, &dict),
+            Err(e) => {
+                emit_log(&app, &runtime, format!("Meeting notes fallback: {e}"));
+                voice_flow_core::pipeline::basic_cleanup(&expanded)
+            }
+        }
+    } else {
+        voice_flow_core::pipeline::basic_cleanup(&expanded)
+    };
+
+    let out_words = final_notes.split_whitespace().count();
+    let raw_words = raw.split_whitespace().count();
+    {
+        let mut guard = runtime
+            .persisted
+            .lock()
+            .map_err(|_| "state lock poisoned".to_string())?;
+        if let Some(entry) = guard.history.iter_mut().find(|h| h.id == id) {
+            entry.raw = raw;
+            entry.output = final_notes;
+            entry.words = out_words;
+            entry.raw_words = raw_words;
+            entry.stt_provider = config.stt_provider;
+        }
+    }
+    runtime.save_persisted()?;
+    emit_log(&app, &runtime, "Re-transcribed and updated meeting notes");
+    emit_bootstrap(&app, &runtime);
+    let autostart = app.autolaunch().is_enabled().unwrap_or(false);
+    runtime.bootstrap(autostart)
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioImportProgressPayload {
@@ -937,25 +1128,18 @@ async fn transcribe_single_audio_path(
     .map_err(|e| format!("Audio decode task failed: {e}"))?
     .map_err(|e| e.to_string())?;
 
-    let chunks = split_wav_16k_chunks(&wav_bytes, 420).map_err(|e| e.to_string())?;
-    let hint = if chunks.len() > 1 {
-        String::new()
-    } else {
-        build_whisper_hint(&dict, None)
-    };
-    let mut parts = Vec::with_capacity(chunks.len());
-    for chunk in chunks {
-        let text = runtime
-            .ai
-            .transcribe(&config, &runtime.secrets, &chunk, &hint, Some(&runtime.models_dir))
-            .await
-            .map_err(|e| format!("Audio transcription failed: {e}"))?;
-        if !text.trim().is_empty() {
-            parts.push(text.trim().to_string());
-        }
-    }
-
-    let raw = parts.join(" ");
+    let hint = build_whisper_hint(&dict, None);
+    let raw = crate::transcribe_wav_chunks_with_retry(
+        &runtime.ai,
+        &config,
+        &runtime.secrets,
+        &wav_bytes,
+        &hint,
+        Some(&runtime.models_dir),
+        |_, _| {},
+    )
+    .await
+    .map_err(|e| format!("Audio transcription failed: {e}"))?;
     if raw.trim().is_empty() {
         return Err("No speech was detected in that audio file.".to_string());
     }
@@ -1004,15 +1188,24 @@ async fn transcribe_single_audio_path(
         app_name: Some(file_name.clone()),
         stt_provider: config.stt_provider,
         pinned: false,
+        audio_file: None,
+        archived: false,
     };
 
+    let mut removed_files = Vec::new();
     {
         let mut guard = runtime
             .persisted
             .lock()
             .map_err(|_| "state lock poisoned".to_string())?;
         guard.history.insert(0, entry.clone());
-        guard.history.truncate(500);
+        if guard.history.len() > 500 {
+            for old in guard.history.drain(500..) {
+                if let Some(f) = old.audio_file {
+                    removed_files.push(f);
+                }
+            }
+        }
         guard.usage.push(UsageRecord {
             timestamp_ms: now_ms,
             duration_secs,
@@ -1020,6 +1213,9 @@ async fn transcribe_single_audio_path(
         });
         let cutoff = now_ms - 86_400_000;
         guard.usage.retain(|u| u.timestamp_ms >= cutoff);
+    }
+    for file in removed_files {
+        runtime.delete_recording_file(&file);
     }
     runtime.save_persisted()?;
     emit_log(
