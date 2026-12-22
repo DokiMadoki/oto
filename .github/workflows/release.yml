@@ -46,8 +46,8 @@ jobs:
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_vulkan }}
         shell: pwsh
         run: |
-          $ver = (curl.exe -fsSL "https://vulkan.lunarg.com/sdk/latest/windows.txt").Trim()
-          if (-not $ver) { throw "Could not resolve latest Vulkan SDK version" }
+          # Pinned because Vulkan SDK 1.4.370.0 shaderc fails optimizing whisper-rs-sys v0.15.0 shaders (RoundingModeRTE duplicate error).
+          $ver = "1.4.363.1"
           Write-Host "Installing LunarG Vulkan SDK $ver..."
           $installer = Join-Path $env:TEMP "vulkan_sdk.exe"
           curl.exe -fsSL "https://sdk.lunarg.com/sdk/download/$ver/windows/vulkan_sdk.exe" -o $installer
